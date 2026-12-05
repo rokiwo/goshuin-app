@@ -205,12 +205,12 @@ async function callGeminiApi({
 }
 
 /**
- * 機能1: 寺社のAI深掘り解説＋Web上の実在御朱印レポート（ホトカミ・Omairi・SNS・公式情報）を検索・生成
+ * 機能1: 寺社のAI深掘り解説＋Web上の実在御朱印レポート（ホトカミ・Instagram・公式情報）を検索・生成
  */
 export async function generateSpotAiGuide(spot) {
   const prompt = `
 あなたは日本の神社仏閣と御朱印文化に精通した専門リサーチャーです。
-以下の「所在地が一致する特定の1寺社」について、ホトカミ（hotokami.jp）・Omairi・公式サイト等の授与実績に基づきJSON形式で作成してください。
+以下の「所在地が一致する特定の1寺社」について、ホトカミ（hotokami.jp）・Instagram・公式サイト等の授与実績に基づきJSON形式で作成してください。
 ※全国に同名の神社・寺院がある場合は、必ず所在地「${spot.address || '日本'}」（緯度:${spot.lat}, 経度:${spot.lng}）の寺社だけに限定し、他県・他地域の同名神社の御朱印情報を絶対に混ぜないでください。
 
 【対象寺社】

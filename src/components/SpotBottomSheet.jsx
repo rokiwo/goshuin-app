@@ -49,7 +49,6 @@ import {
   getGeminiApiKey
 } from '../services/geminiService.js';
 import {
-  fetchRealWebPhotos,
   buildRealGoshuinLinks,
   extractSpotAreaKeywords
 } from '../services/realGoshuinService.js';
@@ -61,7 +60,7 @@ import { useBackHandler } from '../contexts/BackHandlerContext.jsx';
 
 /**
  * ピンまたはカードをタップした際に画面下部からスムーズにスライドアップする
- * 「実物Web写真＆ホトカミ/Instagram/Google画像連携・参拝日付編集・AI調査ボトムシート」
+ * 「ホトカミ/Instagram連携・参拝日付編集・AI調査ボトムシート」
  * ★同じ社寺の複数御朱印登録・巡拝グループ分け・実物御朱印帳への振り分けに対応
  */
 export default function SpotBottomSheet({
@@ -127,10 +126,6 @@ export default function SpotBottomSheet({
     priority: 20
   });
 
-  // Web上の実在写真ステート
-  const [webPhotos, setWebPhotos] = useState([]);
-  const [isLoadingWebPhotos, setIsLoadingWebPhotos] = useState(false);
-
   // AI機能用のローディング・エラーステート
   const [isGeneratingGuide, setIsGeneratingGuide] = useState(false);
   const [isAnalyzingPhoto, setIsAnalyzingPhoto] = useState(false);
@@ -157,27 +152,6 @@ export default function SpotBottomSheet({
     setJustStamped(false);
     setAiError('');
   }, [activeRecord?.spotId, activeRecord?.memo, activeRecord?.visitedDate, activeRecord?.groupName, activeRecord?.bookId]);
-
-  // スポットを開いたときにWeb上の実在写真（Wikimedia / Wikipedia公開写真・5km座標一致＆地域限定）を自動検索
-  useEffect(() => {
-    let active = true;
-    if (!spot?.name) {
-      setWebPhotos([]);
-      return;
-    }
-    setIsLoadingWebPhotos(true);
-    fetchRealWebPhotos(spot)
-      .then((photos) => {
-        if (active) setWebPhotos(photos);
-      })
-      .finally(() => {
-        if (active) setIsLoadingWebPhotos(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [spot?.id, spot?.name, spot?.address, spot?.lat, spot?.lng]);
 
   if (!spot) return null;
 
@@ -917,12 +891,12 @@ export default function SpotBottomSheet({
             )}
           </div>
 
-          {/* ホトカミ・Instagram・Google画像等で「実際にもらえる本物の御朱印写真」を見るセクション（地域指定・同名混入防止） */}
-          <div className="rounded-2xl bg-washi border-2 border-kin/60 p-4 shadow-sm space-y-3">
+          {/* ホトカミ公式Web・Instagram限定で「実際にもらえる御朱印」を確認するセクション（地域指定・同名混入防止） */}
+          <div className="rounded-2xl bg-washi border-2 border-kin/60 p-4 shadow-sm space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="font-serif font-black text-sm text-sumi flex items-center gap-1.5">
                 <Search className="w-4 h-4 text-shuiro" />
-                ホトカミ・SNSで「実物の御朱印」を確認
+                ホトカミ・Instagramで御朱印を確認
               </h3>
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-shuiro/10 text-shuiro font-bold">
                 📍{extractSpotAreaKeywords(spot).areaLabel}で同名除外
@@ -930,41 +904,8 @@ export default function SpotBottomSheet({
             </div>
 
             <p className="text-[11px] text-sumi-muted leading-relaxed">
-              全国の同名神社が混ざらないよう、所在地（{extractSpotAreaKeywords(spot).areaLabel}）を自動付与してホトカミ授与実績・Instagram・Google画像を検索します。
+              全国の同名神社が混ざらないよう、所在地（{extractSpotAreaKeywords(spot).areaLabel}）を自動付与してホトカミ公式Web・Instagramで検索します。
             </p>
-
-            {isLoadingWebPhotos ? (
-              <div className="flex items-center gap-2 text-xs text-sumi-muted py-2">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-kin-dark" />
-                <span>Web公開写真を検索中...</span>
-              </div>
-            ) : webPhotos.length > 0 ? (
-              <div className="space-y-1.5">
-                <span className="text-[10px] font-bold text-kin-dark flex items-center gap-1">
-                  <ImageIcon className="w-3 h-3" /> Web公開されている「{spot.name}」の実物写真
-                </span>
-                <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
-                  {webPhotos.map((photo, idx) => (
-                    <a
-                      key={idx}
-                      href={photo.sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="shrink-0 w-36 rounded-xl overflow-hidden border border-washi-border bg-washi-dark shadow-sm group"
-                    >
-                      <img
-                        src={photo.url}
-                        alt={photo.title}
-                        className="w-36 h-24 object-cover group-hover:scale-105 transition"
-                      />
-                      <p className="text-[10px] text-sumi truncate px-2 py-1 font-medium">
-                        {photo.title}
-                      </p>
-                    </a>
-                  ))}
-                </div>
-              </div>
-            ) : null}
 
             <div className="grid grid-cols-2 gap-2 pt-1">
               {realGoshuinLinks.map((link) => (
@@ -973,17 +914,17 @@ export default function SpotBottomSheet({
                   href={link.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="p-2.5 rounded-xl border border-washi-border bg-washi-dark/70 hover:border-kin transition flex flex-col justify-between group"
+                  className="p-3 rounded-xl border border-washi-border bg-washi-dark/70 hover:border-kin transition flex flex-col justify-between group"
                 >
-                  <div className="flex items-center justify-between gap-1 mb-1">
+                  <div className="flex items-center justify-between gap-1 mb-1.5">
                     <span
                       className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${link.badgeColor}`}
                     >
-                      {link.label.split('（')[0]}
+                      {link.label}
                     </span>
-                    <ExternalLink className="w-3 h-3 text-sumi-muted group-hover:text-shuiro shrink-0" />
+                    <ExternalLink className="w-3.5 h-3.5 text-sumi-muted group-hover:text-shuiro shrink-0" />
                   </div>
-                  <p className="text-[11px] font-serif font-bold text-sumi leading-tight">
+                  <p className="text-[11px] font-serif font-bold text-sumi leading-snug">
                     {link.subLabel}
                   </p>
                 </a>

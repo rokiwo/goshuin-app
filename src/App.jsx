@@ -69,7 +69,8 @@ function AppContent({ activeTab, setActiveTab }) {
     })).sort((a, b) => a.distanceKm - b.distanceKm)
   );
 
-  const [filterType, setFilterType] = useState('all');
+  // 初期表示は「御朱印あり有力（＋参拝済・お気に入り）」のみをスッキリマッピング（検索・登録時は全国全社寺がヒット）
+  const [filterType, setFilterType] = useState('goshuin');
   const [selectedFavPrefecture, setSelectedFavPrefecture] = useState('ALL');
   const [favFitTrigger, setFavFitTrigger] = useState(0);
   const [selectedSpot, setSelectedSpot] = useState(null);
@@ -346,7 +347,10 @@ function AppContent({ activeTab, setActiveTab }) {
         curUser?.lng
       );
       setSpots(result.spots);
-      setStatusMessage(`半径${radiusKm}km以内の御朱印社寺 ${result.spots.length}件を表示中`);
+      const goshuinCount = result.spots.filter((s) => s.hasGoshuin).length;
+      setStatusMessage(
+        `半径${radiusKm}km以内の御朱印有力 ${goshuinCount}件を表示中`
+      );
     } catch {
       setStatusMessage(`主要御朱印社寺 ${SEED_SPOTS.length}件を表示中`);
     } finally {

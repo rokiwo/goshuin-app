@@ -501,11 +501,24 @@ export default function MapView({
     setManualFavFitCount((c) => c + 1);
   };
 
+  // 検索からピン留めしたID集合（御朱印有力絞込中でも検索・選択した社寺は必ず表示）
+  const pinnedSearchIdSet = React.useMemo(
+    () => new Set(pinnedSearchSpots.map((p) => p.id)),
+    [pinnedSearchSpots]
+  );
+
   // フィルタ適用後のスポット一覧
   const filteredSpots = React.useMemo(
     () =>
       allMapSpots.filter((spot) => {
-        if (filterType === 'goshuin') return Boolean(spot.hasGoshuin);
+        if (filterType === 'goshuin') {
+          return (
+            Boolean(spot.hasGoshuin) ||
+            Boolean(visitMap[spot.id]?.visited) ||
+            Boolean(favoriteMap[spot.id]) ||
+            pinnedSearchIdSet.has(spot.id)
+          );
+        }
         if (filterType === 'shrine') return spot.type === 'shrine';
         if (filterType === 'temple') return spot.type === 'temple';
         if (filterType === 'favorite') {
@@ -518,7 +531,15 @@ export default function MapView({
         if (filterType === 'visited') return Boolean(visitMap[spot.id]?.visited);
         return true;
       }),
-    [allMapSpots, filterType, favoriteMap, activeFavPref, resolveSpotPrefecture, visitMap]
+    [
+      allMapSpots,
+      filterType,
+      favoriteMap,
+      activeFavPref,
+      resolveSpotPrefecture,
+      visitMap,
+      pinnedSearchIdSet
+    ]
   );
 
   // お気に入り表示や選択県の切替時、該当県のピン全体が収まる位置へ自動ズーム
@@ -591,7 +612,7 @@ export default function MapView({
               type="button"
               onClick={() => setIsToolsExpanded((prev) => !prev)}
               className={`px-2.5 py-2 rounded-2xl border-2 text-[11px] font-serif font-bold shadow-lg flex items-center gap-1 shrink-0 active:scale-95 transition whitespace-nowrap ${
-                isToolsExpanded || filterType !== 'all'
+                isToolsExpanded || filterType !== 'goshuin'
                   ? 'bg-kin text-sumi border-sumi'
                   : 'bg-washi/95 text-sumi border-kin'
               }`}
@@ -821,9 +842,9 @@ export default function MapView({
             )}
             <button
               type="button"
-              onClick={() => onFilterChange('all')}
+              onClick={() => onFilterChange('goshuin')}
               className={`${isCoupleConnected && onQuickSyncCouple ? '' : 'ml-auto '}px-2 py-1 rounded-full bg-shuiro/90 hover:bg-shuiro text-washi text-[10px] font-serif font-bold whitespace-nowrap shrink-0 flex items-center gap-0.5 active:scale-95 transition border border-white/20`}
-              title="お気に入り絞込を解除して全社寺表示に戻す"
+              title="お気に入り絞込を解除して標準表示（御朱印有力）に戻す"
             >
               <X className="w-3 h-3" />
               <span>解除</span>
@@ -838,27 +859,40 @@ export default function MapView({
             <div className="flex items-center justify-between gap-1 overflow-x-auto no-scrollbar">
               <button
                 type="button"
-                onClick={() => onFilterChange('all')}
-                className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition whitespace-nowrap ${
-                  filterType === 'all'
-                    ? 'bg-kin text-sumi font-bold shadow-sm'
-                    : 'text-washi/80 hover:text-washi'
-                }`}
-              >
-                全社寺({allMapSpots.length})
-              </button>
-              <button
-                type="button"
                 onClick={() => onFilterChange('goshuin')}
                 className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition flex items-center gap-1 whitespace-nowrap ${
                   filterType === 'goshuin'
                     ? 'bg-kin text-sumi font-bold shadow-sm'
                     : 'text-kin-light hover:text-washi'
                 }`}
-                title="社務所・公式サイト・Wikipedia等で御朱印の授与実績が有力な社寺に絞り込み"
+                title="御朱印の授与実績が有力な主要社寺＋自分の参拝済・お気に入りに絞り込み（標準）"
               >
                 <Sparkles className="w-3 h-3 shrink-0" />
-                <span>御朱印有力({allMapSpots.filter((s) => s.hasGoshuin).length})</span>
+                <span>
+                  御朱印有力(
+                  {
+                    allMapSpots.filter(
+                      (s) =>
+                        s.hasGoshuin ||
+                        visitMap[s.id]?.visited ||
+                        favoriteMap[s.id] ||
+                        pinnedSearchIdSet.has(s.id)
+                    ).length
+                  }
+                  )
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onFilterChange('all')}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition whitespace-nowrap ${
+                  filterType === 'all'
+                    ? 'bg-kin text-sumi font-bold shadow-sm'
+                    : 'text-washi/80 hover:text-washi'
+                }`}
+                title="小社・無人社を含めた全社寺を表示"
+              >
+                全社寺({allMapSpots.length})
               </button>
               <button
                 type="button"
