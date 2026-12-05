@@ -1,6 +1,21 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Compass, BookOpen, MapPin, Sparkles, KeyRound, PlusCircle, Heart, HardDrive } from 'lucide-react';
+import {
+  Compass,
+  BookOpen,
+  MapPin,
+  Sparkles,
+  KeyRound,
+  PlusCircle,
+  Heart,
+  HardDrive,
+  Settings,
+  Star,
+  X,
+  CheckCircle2,
+  RefreshCw
+} from 'lucide-react';
+import { emitToast } from './utils/toast.js';
 import { db, getPlaceId, extractPrefectureFromSpot } from './db/database.js';
 import { DEFAULT_CENTER, SEED_SPOTS } from './data/seedSpots.js';
 import { fetchNearbyWorshipSpots, calculateDistanceKm } from './services/overpassApi.js';
@@ -35,6 +50,9 @@ function AppContent({ activeTab, setActiveTab }) {
   const [isAddPastModalOpen, setIsAddPastModalOpen] = useState(false);
   const [isCoupleModalOpen, setIsCoupleModalOpen] = useState(false);
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
+  const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
+  const [toastState, setToastState] = useState(null);
+  const toastTimerRef = useRef(null);
 
   const [hasApiKey, setHasApiKey] = useState(() => Boolean(getGeminiApiKey()));
   const [isCoupleConnected, setIsCoupleConnected] = useState(() =>
@@ -115,6 +133,31 @@ function AppContent({ activeTab, setActiveTab }) {
     onBack: () => setIsAiModalOpen(false),
     priority: 10
   });
+
+  useBackHandler({
+    id: 'settings-menu-sheet',
+    isOpen: isSettingsMenuOpen,
+    onBack: () => setIsSettingsMenuOpen(false),
+    priority: 12
+  });
+
+  // グローバルトースト通知リスナー
+  useEffect(() => {
+    const handleToast = (ev) => {
+      const detail = ev?.detail;
+      if (!detail?.message) return;
+      setToastState(detail);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => {
+        setToastState(null);
+      }, 2400);
+    };
+    window.addEventListener('goshuin-toast', handleToast);
+    return () => {
+      window.removeEventListener('goshuin-toast', handleToast);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   // アプリ終了確認アナウンスの開閉ステート
   const { isExitConfirmOpen, setIsExitConfirmOpen } = useBackHandlerContext();
@@ -324,6 +367,9 @@ function AppContent({ activeTab, setActiveTab }) {
     if (!getSavedCouplePasscode()) return { ok: false, skipped: true };
     const res = await syncCoupleGoshuinData();
     if (res?.hasApiKeyNow) setHasApiKey(true);
+    if (res?.ok) {
+      emitToast(`共有データを最新にしました（${res.syncedAt}）`);
+    }
     return res;
   }, []);
 
@@ -502,86 +548,55 @@ function AppContent({ activeTab, setActiveTab }) {
     loadNearbySpots(userLocation.lat, userLocation.lng);
   };
 
-  // 共通アクションボタン群（Androidは上部バナーに配置、iPhoneは上部誤タップ・触れなくなる問題防止のため下部ドックに配置）
-  const actionButtonsRow = (
-    <div className="grid grid-cols-4 gap-1.5">
-      {/* 過去の御朱印追加ボタン */}
-      <button
-        type="button"
-        onClick={() => setIsAddPastModalOpen(true)}
-        className="py-1.5 px-2 rounded-xl bg-shuiro border border-kin/60 text-washi text-[11px] font-serif font-bold flex items-center justify-center gap-1 active:scale-95 transition shadow whitespace-nowrap"
-        title="過去の御朱印を写真・日付・場所で登録"
-      >
-        <PlusCircle className="w-3 h-3 text-kin shrink-0" />
-        <span>追加</span>
-      </button>
-
-      {/* データ移行・バックアップボタン */}
-      <button
-        type="button"
-        onClick={() => setIsBackupModalOpen(true)}
-        className="py-1.5 px-2 rounded-xl border border-kin/45 bg-sumi-light text-kin text-[11px] font-serif font-bold flex items-center justify-center gap-1 active:scale-95 transition shadow whitespace-nowrap"
-        title="データ移行・バックアップの書き出し＆復元"
-      >
-        <HardDrive className="w-3 h-3 text-kin shrink-0" />
-        <span>移行</span>
-      </button>
-
-      {/* 夫婦共有ボタン */}
-      <button
-        type="button"
-        onClick={() => setIsCoupleModalOpen(true)}
-        className={`py-1.5 px-2 rounded-xl border text-[11px] font-serif font-bold flex items-center justify-center gap-1 active:scale-95 transition whitespace-nowrap ${
-          isCoupleConnected
-            ? 'bg-[#b84a62] border-pink-200 text-white shadow'
-            : 'bg-sumi-light border-pink-300/40 text-pink-200'
-        }`}
-        title="夫婦の合言葉で共有・同期"
-      >
-        <Heart className={`w-3 h-3 shrink-0 ${isCoupleConnected ? 'fill-pink-200 text-pink-200' : ''}`} />
-        <span>{isCoupleConnected ? '共有中' : '夫婦共有'}</span>
-      </button>
-
-      {/* AI設定ボタン */}
-      <button
-        type="button"
-        onClick={() => setIsAiModalOpen(true)}
-        className={`py-1.5 px-2 rounded-xl border text-[11px] font-serif font-bold flex items-center justify-center gap-1 active:scale-95 transition whitespace-nowrap ${
-          hasApiKey
-            ? 'bg-kin/15 border-kin text-kin'
-            : 'bg-sumi-light border-washi/30 text-washi/80'
-        }`}
-        title="Gemini AI設定"
-      >
-        <KeyRound className="w-3 h-3 shrink-0" />
-        <span>{hasApiKey ? 'AI済' : 'AI設定'}</span>
-      </button>
-    </div>
-  );
-
   return (
     <div className="min-h-screen w-full bg-sumi flex justify-center">
       <div className="w-full max-w-[430px] h-[100dvh] bg-washi flex flex-col shadow-2xl relative overflow-hidden border-x border-kin/20">
-        {/* 和モダン上部ヘッダー（Androidは上端ギリギリ＋4ボタン上配置 / iPhoneはタイトルのみで上部干渉を回避） */}
-        <header className="bg-sumi text-washi px-3 pb-1.5 safe-top-header border-b border-kin/40 flex flex-col gap-1 shrink-0 z-30">
-          {/* 上段：アプリアイコン＋横1行タイトル＋周辺社寺ステータス */}
+        {/* スリム1行和モダンヘッダー（地図の表示領域を最大化し、設定系は⚙メニューへ集約） */}
+        <header className="bg-sumi text-washi px-3 pb-1.5 safe-top-header border-b border-kin/40 shrink-0 z-30">
           <div className="flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-2 min-w-0">
               <div className="w-7 h-7 rounded-lg bg-shuiro border border-kin flex items-center justify-center shadow-inner shrink-0">
                 <span className="font-serif font-black text-xs text-washi">朱</span>
               </div>
-              <h1 className="font-serif font-bold text-sm tracking-wider text-washi whitespace-nowrap shrink-0">
-                御朱印めぐり
-              </h1>
+              <div className="min-w-0">
+                <h1 className="font-serif font-bold text-sm tracking-wider text-washi whitespace-nowrap leading-tight">
+                  御朱印めぐり
+                </h1>
+                <p className="text-[9px] text-washi/70 flex items-center gap-0.5 truncate leading-tight">
+                  <MapPin className="w-2.5 h-2.5 text-shuiro shrink-0" />
+                  <span className="truncate">{statusMessage}</span>
+                </p>
+              </div>
             </div>
-            <p className="text-[10px] text-washi/75 flex items-center gap-1 truncate min-w-0">
-              <MapPin className="w-3 h-3 text-shuiro shrink-0" />
-              <span className="truncate">{statusMessage}</span>
-            </p>
-          </div>
 
-          {/* Android・PC用：上部バナー内に4ボタンを配置 */}
-          {!isIOS && actionButtonsRow}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsAddPastModalOpen(true)}
+                className="py-1.5 px-2.5 rounded-xl bg-shuiro border border-kin/70 text-washi text-[11px] font-serif font-bold flex items-center gap-1 active:scale-95 transition shadow whitespace-nowrap"
+                title="過去の御朱印を写真・日付・場所で登録"
+              >
+                <PlusCircle className="w-3.5 h-3.5 text-kin shrink-0" />
+                <span>追加</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsSettingsMenuOpen(true)}
+                className="relative py-1.5 px-2.5 rounded-xl bg-sumi-light border border-kin/50 text-washi text-[11px] font-serif font-bold flex items-center gap-1 active:scale-95 transition shadow whitespace-nowrap"
+                title="夫婦共有・AI設定・データ移行"
+              >
+                <Settings className="w-3.5 h-3.5 text-kin shrink-0" />
+                <span>設定</span>
+                {isCoupleConnected && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-pink-400 border border-sumi absolute -top-0.5 -right-0.5"
+                    title="夫婦共有オン"
+                  />
+                )}
+              </button>
+            </div>
+          </div>
         </header>
 
         {/* メインコンテンツ領域 */}
@@ -640,13 +655,22 @@ function AppContent({ activeTab, setActiveTab }) {
           )}
         </main>
 
-        {/* 下部タブバー（iPhoneでは上部誤タップ防止のため4ボタンも下部ドックへ配置） */}
+        {/* 画面下部の軽量トースト通知（お気に入り追加・メモ保存・共有更新を即フィードバック） */}
+        {toastState && (
+          <div className="pointer-events-none fixed bottom-20 left-1/2 -translate-x-1/2 z-[1400] w-max max-w-[90vw] animate-slide-up">
+            <div className="px-3.5 py-2 rounded-full bg-sumi/95 text-washi border border-kin/70 shadow-2xl flex items-center gap-1.5 text-xs font-serif font-bold backdrop-blur-md">
+              <CheckCircle2 className="w-3.5 h-3.5 text-kin shrink-0" />
+              <span>{toastState.message}</span>
+            </div>
+          </div>
+        )}
+
+        {/* 下部タブバー（シンプル3タブ：探す / 行きたい / 御朱印帳） */}
         <nav
           className={`bg-sumi text-washi border-t border-kin/40 px-3 safe-bottom-nav shrink-0 z-30 ${
             isIOS ? 'pt-1.5' : 'pt-2'
           }`}
         >
-          {isIOS && <div className="mb-1.5">{actionButtonsRow}</div>}
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
@@ -670,8 +694,8 @@ function AppContent({ activeTab, setActiveTab }) {
                   : 'text-washi/70 hover:text-washi'
               }`}
             >
-              <Sparkles className="w-4 h-4 text-kin" />
-              <span>AIコース</span>
+              <Star className="w-4 h-4 text-amber-400 fill-amber-400/30" />
+              <span>行きたい</span>
               {(favoriteRecords || []).length > 0 && (
                 <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-sumi text-[10px] font-sans font-black">
                   {(favoriteRecords || []).length}
@@ -698,6 +722,145 @@ function AppContent({ activeTab, setActiveTab }) {
             </button>
           </div>
         </nav>
+
+        {/* ⚙ 設定ボトムメニュー（夫婦共有・AI設定・データ移行を集約） */}
+        {isSettingsMenuOpen && (
+          <div className="fixed inset-0 z-[1300] flex items-end justify-center">
+            <div
+              className="absolute inset-0 bg-black/50 backdrop-blur-[1px]"
+              onClick={() => setIsSettingsMenuOpen(false)}
+            />
+            <div className="relative w-full max-w-[430px] rounded-t-3xl bg-washi border-t-2 border-kin shadow-2xl p-4 pb-6 space-y-3 animate-slide-up">
+              <div className="flex items-center justify-between pb-2 border-b border-kin/30">
+                <h2 className="font-serif font-black text-sm text-sumi flex items-center gap-1.5">
+                  <Settings className="w-4 h-4 text-shuiro" />
+                  アプリ設定・共有・移行
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsMenuOpen(false)}
+                  className="p-1.5 rounded-xl bg-sumi/10 text-sumi active:scale-95 transition"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsMenuOpen(false);
+                    setIsCoupleModalOpen(true);
+                  }}
+                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-pink-400 flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                        isCoupleConnected
+                          ? 'bg-[#b84a62] text-white'
+                          : 'bg-pink-100 text-pink-600'
+                      }`}
+                    >
+                      <Heart className={`w-4 h-4 ${isCoupleConnected ? 'fill-white' : ''}`} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-serif font-bold text-xs text-sumi">
+                        夫婦クラウド共有・同期
+                      </p>
+                      <p className="text-[10px] text-sumi-muted truncate">
+                        {isCoupleConnected
+                          ? '合言葉で接続中（お気に入り・御朱印帳を自動同期）'
+                          : '合言葉を設定して2人のスマホで自動共有'}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                      isCoupleConnected
+                        ? 'bg-pink-100 text-pink-700 border border-pink-300'
+                        : 'bg-sumi/10 text-sumi-muted'
+                    }`}
+                  >
+                    {isCoupleConnected ? '共有中' : '未設定'}
+                  </span>
+                </button>
+
+                {isCoupleConnected && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setIsSettingsMenuOpen(false);
+                      try {
+                        await handleQuickSyncCouple();
+                      } catch {
+                        emitToast('同期に失敗しました。通信状況をご確認ください', 'warn');
+                      }
+                    }}
+                    className="w-full py-2 px-3 rounded-xl bg-pink-50 border border-pink-300 text-pink-700 text-xs font-serif font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>今すぐ夫婦データを手動同期する</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsMenuOpen(false);
+                    setIsAiModalOpen(true);
+                  }}
+                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-kin flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-sumi text-kin flex items-center justify-center shrink-0">
+                      <KeyRound className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-serif font-bold text-xs text-sumi">Gemini AI 設定</p>
+                      <p className="text-[10px] text-sumi-muted truncate">
+                        AIルート作成・御朱印鑑定のAPIキー設定
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                      hasApiKey
+                        ? 'bg-kin/20 text-kin-dark border border-kin'
+                        : 'bg-sumi/10 text-sumi-muted'
+                    }`}
+                  >
+                    {hasApiKey ? '設定済' : '未設定'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsMenuOpen(false);
+                    setIsBackupModalOpen(true);
+                  }}
+                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-kin flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                      <HardDrive className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-serif font-bold text-xs text-sumi">
+                        データ移行・バックアップ
+                      </p>
+                      <p className="text-[10px] text-sumi-muted truncate">
+                        機種変更用のファイル書き出し・復元
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[10px] text-sumi-muted shrink-0">開く →</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <SpotBottomSheet
           spot={liveSelectedSpot}

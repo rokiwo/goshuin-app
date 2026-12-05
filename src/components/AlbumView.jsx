@@ -23,7 +23,10 @@ import {
   Settings,
   ChevronRight,
   HardDrive,
-  ArrowUpDown
+  ArrowUpDown,
+  Search,
+  Map as MapIcon,
+  Grid3X3
 } from 'lucide-react';
 import GoshuinSampleGraphic from './GoshuinSampleGraphic.jsx';
 import GoshuinShowcaseModal from './GoshuinShowcaseModal.jsx';
@@ -32,11 +35,14 @@ import BookManageModal from './BookManageModal.jsx';
 import BookAssignModal from './BookAssignModal.jsx';
 import AlbumPlaceGroupView from './AlbumPlaceGroupView.jsx';
 import AlbumCustomGroupView from './AlbumCustomGroupView.jsx';
+import JapanConquestMap from './JapanConquestMap.jsx';
 import {
   sortVisitsByReceivedOrder,
   deleteVisitRecord,
   rotateBase64Image90,
-  saveVisitRecord
+  saveVisitRecord,
+  extractPrefectureFromSpot,
+  ALL_PREFECTURES
 } from '../db/database.js';
 import { useBackHandler } from '../contexts/BackHandlerContext.jsx';
 
@@ -285,10 +291,41 @@ export default function AlbumView({
     Math.max(4, Math.round(((totalVisited - rankInfo.prev) / tierSpan) * 100))
   );
 
+  // 御朱印帳内の社寺名検索 ＆ 都道府県絞り込み
+  const [searchText, setSearchText] = useState('');
+  const [selectedPrefFilter, setSelectedPrefFilter] = useState('ALL');
+
+  const prefectureStats = React.useMemo(() => {
+    const counts = {};
+    for (const r of visitedList) {
+      const pref = r.prefecture || extractPrefectureFromSpot(r);
+      if (pref && pref !== '未分類') {
+        counts[pref] = (counts[pref] || 0) + 1;
+      }
+    }
+    const ordered = ALL_PREFECTURES.filter((p) => counts[p] > 0).map((p) => ({
+      prefecture: p,
+      count: counts[p]
+    }));
+    return {
+      list: ordered,
+      conqueredCount: ordered.length
+    };
+  }, [visitedList]);
+
   const filteredList = visitedList.filter((item) => {
-    if (tabFilter === 'photo') return Boolean(item.photoDataUrl);
-    if (tabFilter === 'shrine') return item.type === 'shrine';
-    if (tabFilter === 'temple') return item.type === 'temple';
+    if (tabFilter === 'photo' && !item.photoDataUrl) return false;
+    if (tabFilter === 'shrine' && item.type !== 'shrine') return false;
+    if (tabFilter === 'temple' && item.type !== 'temple') return false;
+    if (selectedPrefFilter !== 'ALL') {
+      const pref = item.prefecture || extractPrefectureFromSpot(item);
+      if (pref !== selectedPrefFilter) return false;
+    }
+    const q = searchText.trim().toLowerCase();
+    if (q) {
+      const hay = `${item.name || ''} ${item.address || ''} ${item.memo || ''} ${item.groupName || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
 
@@ -794,101 +831,175 @@ export default function AlbumView({
         </div>
       )}
 
-      {/* ★鑑賞スタイル切り替えバー（時系列・社寺別まとめ・巡拝グループ） */}
-      <div className="p-1 rounded-2xl bg-washi border border-kin/40 shadow-sm flex items-center justify-between gap-1">
+      {/* ★鑑賞スタイル切り替えバー（時系列・社寺別・グループ・47都道府県日本地図） */}
+      <div className="p-1 rounded-2xl bg-washi border border-kin/40 shadow-sm grid grid-cols-4 gap-1">
         <button
           type="button"
           onClick={() => setDisplayStyle('timeline')}
-          className={`flex-1 py-1.5 rounded-xl font-serif font-bold text-xs flex items-center justify-center gap-1 transition ${
+          className={`py-1.5 px-1 rounded-xl font-serif font-bold text-[11px] flex items-center justify-center gap-1 transition whitespace-nowrap ${
             displayStyle === 'timeline'
               ? 'bg-shuiro text-washi shadow-sm'
               : 'text-sumi-muted hover:text-sumi'
           }`}
         >
-          <BookOpenText className="w-3.5 h-3.5" />
+          <BookOpenText className="w-3.5 h-3.5 shrink-0" />
           <span>時系列</span>
         </button>
 
         <button
           type="button"
           onClick={() => setDisplayStyle('place')}
-          className={`flex-1 py-1.5 rounded-xl font-serif font-bold text-xs flex items-center justify-center gap-1 transition ${
+          className={`py-1.5 px-1 rounded-xl font-serif font-bold text-[11px] flex items-center justify-center gap-1 transition whitespace-nowrap ${
             displayStyle === 'place'
               ? 'bg-shuiro text-washi shadow-sm'
               : 'text-sumi-muted hover:text-sumi'
           }`}
         >
-          <Layers className="w-3.5 h-3.5" />
-          <span>社寺別まとめ</span>
+          <Layers className="w-3.5 h-3.5 shrink-0" />
+          <span>社寺別</span>
         </button>
 
         <button
           type="button"
           onClick={() => setDisplayStyle('group')}
-          className={`flex-1 py-1.5 rounded-xl font-serif font-bold text-xs flex items-center justify-center gap-1 transition ${
+          className={`py-1.5 px-1 rounded-xl font-serif font-bold text-[11px] flex items-center justify-center gap-1 transition whitespace-nowrap ${
             displayStyle === 'group'
               ? 'bg-shuiro text-washi shadow-sm'
               : 'text-sumi-muted hover:text-sumi'
           }`}
         >
-          <Award className="w-3.5 h-3.5" />
-          <span>巡拝グループ</span>
+          <Award className="w-3.5 h-3.5 shrink-0" />
+          <span>グループ</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setDisplayStyle('map')}
+          className={`py-1.5 px-1 rounded-xl font-serif font-bold text-[11px] flex items-center justify-center gap-1 transition whitespace-nowrap ${
+            displayStyle === 'map'
+              ? 'bg-shuiro text-washi shadow-sm'
+              : 'text-sumi-muted hover:text-sumi'
+          }`}
+          title="47都道府県の御朱印獲得数を色分けした日本地図"
+        >
+          <MapIcon className="w-3.5 h-3.5 shrink-0" />
+          <span>日本地図</span>
         </button>
       </div>
 
-      {/* 絞り込みピル */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
-        {[
-          { id: 'all', label: `すべて (${totalVisited})` },
-          { id: 'photo', label: `写真 (${totalPhotos})` },
-          { id: 'shrine', label: `⛩️神社 (${shrineCount})` },
-          { id: 'temple', label: `☸️お寺 (${templeCount})` }
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setTabFilter(tab.id)}
-            className={`px-3 py-1.5 rounded-full text-xs font-serif font-bold transition whitespace-nowrap shrink-0 ${
-              tabFilter === tab.id
-                ? 'bg-sumi text-kin border border-kin shadow-sm'
-                : 'bg-washi text-sumi-muted border border-washi-border'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+      {/* ★47都道府県制覇マップ以外のとき：御朱印帳内検索 ＆ 都道府県フィルタ ＆ 種別ピル */}
+      {displayStyle !== 'map' && (
+        <>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex-1 min-w-0 flex items-center gap-1.5 rounded-xl border border-kin/50 bg-washi px-2.5 py-1.5 shadow-sm">
+              <Search className="w-3.5 h-3.5 text-shuiro shrink-0" />
+              <input
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="御朱印帳を検索（社寺名・メモ）"
+                className="w-full min-w-0 bg-transparent text-xs font-serif text-sumi focus:outline-none"
+              />
+              {searchText && (
+                <button
+                  type="button"
+                  onClick={() => setSearchText('')}
+                  className="text-sumi-muted hover:text-sumi shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
 
-      {/* 時系列ビュー専用：表示スタイル切替 ＆ 並び順切替（古い順 ⇔ 新しい順） */}
+            <select
+              value={selectedPrefFilter}
+              onChange={(e) => setSelectedPrefFilter(e.target.value)}
+              className={`rounded-xl border px-2 py-1.5 text-xs font-serif font-bold shrink-0 focus:outline-none shadow-sm ${
+                selectedPrefFilter !== 'ALL'
+                  ? 'bg-shuiro text-washi border-shuiro'
+                  : 'bg-washi text-sumi border-kin/50'
+              }`}
+              title="都道府県で絞り込み"
+            >
+              <option value="ALL" className="text-sumi bg-washi">
+                全国 ({prefectureStats.conqueredCount}県)
+              </option>
+              {prefectureStats.list.map((ps) => (
+                <option key={ps.prefecture} value={ps.prefecture} className="text-sumi bg-washi">
+                  {ps.prefecture} ({ps.count})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* 絞り込みピル */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+            {[
+              { id: 'all', label: `すべて (${totalVisited})` },
+              { id: 'photo', label: `写真 (${totalPhotos})` },
+              { id: 'shrine', label: `⛩️神社 (${shrineCount})` },
+              { id: 'temple', label: `☸️お寺 (${templeCount})` }
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setTabFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-full text-xs font-serif font-bold transition whitespace-nowrap shrink-0 ${
+                  tabFilter === tab.id
+                    ? 'bg-sumi text-kin border border-kin shadow-sm'
+                    : 'bg-washi text-sumi-muted border border-washi-border'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* 時系列ビュー専用：表示スタイル切替（蛇腹帖 / 2列 / 3列写真）＆ 並び順切替 */}
       {displayStyle === 'timeline' && (
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          {/* 左：蛇腹帖 / 一覧 切替 */}
+          {/* 左：蛇腹帖 / 2列 / 3列写真 切替 */}
           <div className="flex items-center bg-washi border border-washi-border rounded-full p-0.5 shadow-sm shrink-0">
             <button
               type="button"
               onClick={() => setViewMode('jabara')}
               title="蛇腹ブック表示"
-              className={`px-2.5 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition ${
+              className={`px-2 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition whitespace-nowrap ${
                 viewMode === 'jabara'
                   ? 'bg-shuiro text-washi shadow-sm'
                   : 'text-sumi-muted hover:text-sumi'
               }`}
             >
-              <BookOpenText className="w-3.5 h-3.5" />
-              <span>蛇腹帖</span>
+              <BookOpenText className="w-3 h-3" />
+              <span>蛇腹</span>
             </button>
             <button
               type="button"
               onClick={() => setViewMode('grid')}
-              title="2列ギャラリー表示"
-              className={`px-2.5 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition ${
+              title="2列カード表示"
+              className={`px-2 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition whitespace-nowrap ${
                 viewMode === 'grid'
                   ? 'bg-shuiro text-washi shadow-sm'
                   : 'text-sumi-muted hover:text-sumi'
               }`}
             >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              <span>一覧</span>
+              <LayoutGrid className="w-3 h-3" />
+              <span>2列</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('gallery3')}
+              title="3列写真ギャラリー表示"
+              className={`px-2 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition whitespace-nowrap ${
+                viewMode === 'gallery3'
+                  ? 'bg-shuiro text-washi shadow-sm'
+                  : 'text-sumi-muted hover:text-sumi'
+              }`}
+            >
+              <Grid3X3 className="w-3 h-3" />
+              <span>3列</span>
             </button>
           </div>
 
@@ -898,7 +1009,7 @@ export default function AlbumView({
               type="button"
               onClick={() => setSortOrder('asc')}
               title="参拝日・拝受順（古い順）"
-              className={`px-2.5 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition ${
+              className={`px-2 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition whitespace-nowrap ${
                 sortOrder === 'asc'
                   ? 'bg-shuiro text-washi shadow-sm'
                   : 'text-sumi-muted hover:text-sumi'
@@ -911,7 +1022,7 @@ export default function AlbumView({
               type="button"
               onClick={() => setSortOrder('desc')}
               title="参拝日・最新順（新しい順）"
-              className={`px-2.5 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition ${
+              className={`px-2 py-1 rounded-full text-[11px] font-serif font-bold flex items-center gap-1 transition whitespace-nowrap ${
                 sortOrder === 'desc'
                   ? 'bg-shuiro text-washi shadow-sm'
                   : 'text-sumi-muted hover:text-sumi'
@@ -924,38 +1035,68 @@ export default function AlbumView({
         </div>
       )}
 
-      {/* 御朱印が空のときのウェルカム表示 */}
-      {filteredList.length === 0 ? (
+      {/* ★47都道府県「御朱印制覇 日本地図」モード */}
+      {displayStyle === 'map' ? (
+        <JapanConquestMap
+          records={visitedList}
+          onSelectRecord={handleCardClick}
+          onFilterByPrefecture={(pref) => {
+            setSelectedPrefFilter(pref);
+            setDisplayStyle('timeline');
+          }}
+        />
+      ) : filteredList.length === 0 ? (
         <div className="jabara-card gold-corner-frame rounded-3xl p-8 text-center space-y-3 my-3">
-          <div className="w-16 h-16 rounded-full bg-shuiro/10 text-shuiro mx-auto flex items-center justify-center border-2 border-shuiro/30 shadow-inner">
-            <BookOpen className="w-7 h-7" />
-          </div>
-          <h3 className="font-serif font-black text-base text-sumi">
-            あなただけの御朱印帳をはじめましょう
-          </h3>
-          <p className="text-xs text-sumi-muted leading-relaxed">
-            すでにお持ちの御朱印写真を「過去の御朱印を追加」から登録するか、
-            <br />
-            マップから訪れた神社・お寺をタップして参拝印を押してみましょう！
-          </p>
-          <div className="flex flex-wrap justify-center gap-2.5 pt-2">
-            <button
-              type="button"
-              onClick={onOpenAddPastModal}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-shuiro text-washi font-serif font-bold text-xs shadow-md active:scale-95 transition"
-            >
-              <PlusCircle className="w-4 h-4" />
-              手持ちの御朱印写真を登録する
-            </button>
-            <button
-              type="button"
-              onClick={onSelectSpotOnMap}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-sumi text-kin font-serif font-bold text-xs shadow-md active:scale-95 transition"
-            >
-              <Compass className="w-4 h-4" />
-              マップで神社・お寺を探す
-            </button>
-          </div>
+          {searchText.trim() || selectedPrefFilter !== 'ALL' ? (
+            <>
+              <p className="font-serif font-black text-sm text-sumi">
+                条件に一致する御朱印が見つかりませんでした
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchText('');
+                  setSelectedPrefFilter('ALL');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-sumi text-kin font-serif font-bold text-xs shadow active:scale-95 transition"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>検索・都道府県絞込をクリア</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="w-16 h-16 rounded-full bg-shuiro/10 text-shuiro mx-auto flex items-center justify-center border-2 border-shuiro/30 shadow-inner">
+                <BookOpen className="w-7 h-7" />
+              </div>
+              <h3 className="font-serif font-black text-base text-sumi">
+                あなただけの御朱印帳をはじめましょう
+              </h3>
+              <p className="text-xs text-sumi-muted leading-relaxed">
+                すでにお持ちの御朱印写真を「過去の御朱印を追加」から登録するか、
+                <br />
+                マップから訪れた神社・お寺をタップして参拝印を押してみましょう！
+              </p>
+              <div className="flex flex-wrap justify-center gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={onOpenAddPastModal}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-shuiro text-washi font-serif font-bold text-xs shadow-md active:scale-95 transition"
+                >
+                  <PlusCircle className="w-4 h-4" />
+                  手持ちの御朱印写真を登録する
+                </button>
+                <button
+                  type="button"
+                  onClick={onSelectSpotOnMap}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-sumi text-kin font-serif font-bold text-xs shadow-md active:scale-95 transition"
+                >
+                  <Compass className="w-4 h-4" />
+                  マップで神社・お寺を探す
+                </button>
+              </div>
+            </>
+          )}
         </div>
       ) : displayStyle === 'place' ? (
         <AlbumPlaceGroupView
@@ -979,6 +1120,55 @@ export default function AlbumView({
           onDeleteRecord={handleDeleteRecord}
           onOpenLightbox={(r) => setLightboxRecord(r)}
         />
+      ) : viewMode === 'gallery3' ? (
+        <div className="grid grid-cols-3 gap-2 pb-8">
+          {filteredList.map((record, idx) => (
+            <div
+              key={record.spotId}
+              onClick={() =>
+                record.photoDataUrl ? setLightboxRecord(record) : handleCardClick(record)
+              }
+              className="rounded-2xl bg-washi border border-kin/50 overflow-hidden shadow-sm flex flex-col cursor-pointer active:scale-95 transition group"
+            >
+              <div className="relative aspect-[3/4] w-full bg-washi-dark flex items-center justify-center overflow-hidden">
+                {record.photoDataUrl ? (
+                  <img
+                    src={record.photoDataUrl}
+                    alt={record.name}
+                    className="w-full h-full object-cover group-hover:scale-105 transition"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center p-2 text-center">
+                    <span className="w-8 h-8 rounded-lg bg-shuiro/15 border border-shuiro/40 text-shuiro font-serif font-black text-xs flex items-center justify-center">
+                      朱
+                    </span>
+                    <span className="text-[9px] text-sumi-muted mt-1 line-clamp-2 font-serif">
+                      {record.name}
+                    </span>
+                  </div>
+                )}
+                <span className="absolute top-1 left-1 px-1.5 py-0.2 rounded bg-sumi/75 text-kin text-[8px] font-mono font-bold">
+                  {record.pageNumber || idx + 1}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCardClick(record);
+                }}
+                className="px-1.5 py-1 bg-washi text-left hover:bg-washi-dark transition"
+              >
+                <p className="text-[10px] font-serif font-bold text-sumi truncate leading-tight">
+                  {record.name}
+                </p>
+                <p className="text-[8px] text-sumi-muted truncate">
+                  {record.visitedDate || '参拝済'}
+                </p>
+              </button>
+            </div>
+          ))}
+        </div>
       ) : viewMode === 'jabara' ? (
         <div className="space-y-4 pb-8">
           {filteredList.map((record, idx) => {

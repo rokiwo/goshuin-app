@@ -57,6 +57,7 @@ import {
   formatDistanceLabel
 } from '../services/shrineSearchService.js';
 import { useBackHandler } from '../contexts/BackHandlerContext.jsx';
+import { emitToast } from '../utils/toast.js';
 
 /**
  * ピンまたはカードをタップした際に画面下部からスムーズにスライドアップする
@@ -110,6 +111,8 @@ export default function SpotBottomSheet({
 
   const [justStamped, setJustStamped] = useState(false);
   const [memoText, setMemoText] = useState('');
+  const [favMemoText, setFavMemoText] = useState('');
+  const [isSavingFavMemo, setIsSavingFavMemo] = useState(false);
   const [visitedDateText, setVisitedDateText] = useState('');
   const [groupNameText, setGroupNameText] = useState('');
   const [selectedBookId, setSelectedBookId] = useState('');
@@ -152,6 +155,10 @@ export default function SpotBottomSheet({
     setJustStamped(false);
     setAiError('');
   }, [activeRecord?.spotId, activeRecord?.memo, activeRecord?.visitedDate, activeRecord?.groupName, activeRecord?.bookId]);
+
+  useEffect(() => {
+    setFavMemoText(favoriteRecord?.memo || '');
+  }, [favoriteRecord?.spotId, favoriteRecord?.memo]);
 
   if (!spot) return null;
 
@@ -283,6 +290,7 @@ export default function SpotBottomSheet({
         bookId: selectedBookId,
         placeId: spot.id
       });
+      emitToast(`「${spot.name}」の御朱印写真を登録しました`);
       if (onSaved) onSaved(updated);
     } catch (error) {
       console.error('写真の保存に失敗しました:', error);
@@ -332,7 +340,17 @@ export default function SpotBottomSheet({
       placeId: spot.id
     });
     setTimeout(() => setIsSavingMemo(false), 600);
+    emitToast('参拝メモを保存しました');
     if (onSaved) onSaved(updated);
+  };
+
+  // お気に入り「行く前メモ」の保存（夫婦共有）
+  const handleSaveFavMemo = async () => {
+    if (!spot?.id) return;
+    setIsSavingFavMemo(true);
+    await saveFavoriteSpot(spot, { memo: favMemoText.trim() });
+    setTimeout(() => setIsSavingFavMemo(false), 600);
+    emitToast('行く前メモを保存しました（共有中）');
   };
 
   // Gemini AI機能1: 登録した御朱印写真の墨書・朱印をマルチモーダル解読
@@ -459,8 +477,10 @@ export default function SpotBottomSheet({
                 onClick={async () => {
                   if (favoriteRecord) {
                     await removeFavoriteSpot(spot.id);
+                    emitToast(`「${spot.name}」をお気に入りから解除しました`);
                   } else {
                     await saveFavoriteSpot(spot);
+                    emitToast(`★「${spot.name}」をお気に入りに追加しました`);
                   }
                 }}
                 className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-serif font-bold transition active:scale-95 border whitespace-nowrap ${
@@ -502,35 +522,114 @@ export default function SpotBottomSheet({
             )}
           </div>
 
-          {/* お気に入り登録時の都道府県セレクター */}
+          {/* お気に入り登録時の都道府県セレクター ＆ 行く前メモ（夫婦共有） */}
           {favoriteRecord && (
-            <div className="mt-2 pt-1.5 border-t border-kin/30 flex items-center justify-between gap-2 text-xs">
-              <span className="text-[11px] font-serif font-bold text-amber-700 flex items-center gap-1 whitespace-nowrap">
-                <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500 shrink-0" />
-                <span>お気に入り登録県:</span>
-              </span>
-              <select
-                value={favoriteRecord.prefecture || extractPrefectureFromSpot(spot)}
-                onChange={(e) => {
-                  saveFavoriteSpot(spot, { prefecture: e.target.value });
-                }}
-                className="rounded-lg border border-amber-500/50 bg-washi px-2 py-0.5 text-xs font-serif font-bold text-sumi focus:outline-none"
-              >
-                {ALL_PREFECTURES.map((pref) => (
-                  <option key={pref} value={pref}>
-                    {pref}
-                  </option>
-                ))}
-              </select>
+            <div className="mt-2 pt-1.5 border-t border-kin/30 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-serif font-bold text-amber-700 flex items-center gap-1 whitespace-nowrap">
+                  <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500 shrink-0" />
+                  <span>お気に入り登録県:</span>
+                </span>
+                <select
+                  value={favoriteRecord.prefecture || extractPrefectureFromSpot(spot)}
+                  onChange={(e) => {
+                    saveFavoriteSpot(spot, { prefecture: e.target.value });
+                    emitToast(`登録県を「${e.target.value}」に変更しました`);
+                  }}
+                  className="rounded-lg border border-amber-500/50 bg-washi px-2 py-0.5 text-xs font-serif font-bold text-sumi focus:outline-none"
+                >
+                  {ALL_PREFECTURES.map((pref) => (
+                    <option key={pref} value={pref}>
+                      {pref}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5 min-w-0">
+                <input
+                  type="text"
+                  value={favMemoText}
+                  onChange={(e) => setFavMemoText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveFavMemo();
+                  }}
+                  placeholder="行く前メモ（例: 受付9-16時 / 駐車場無料 / 切り絵）"
+                  className="flex-1 min-w-0 w-0 rounded-lg border border-amber-400/60 bg-washi px-2 py-1 text-[11px] text-sumi focus:outline-none focus:border-shuiro"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveFavMemo}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-serif font-bold shrink-0 active:scale-95 transition whitespace-nowrap"
+                >
+                  {isSavingFavMemo ? '保存済' : 'メモ保存'}
+                </button>
+              </div>
             </div>
           )}
         </div>
 
-        {/* スクロール可能なコンテンツ領域（1番上に御朱印・写真、その下にステータス） */}
+        {/* スクロール可能なコンテンツ領域（未参拝は「行く前クイック確認」最優先、参拝済は「自分の御朱印」最優先） */}
         <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-4">
           {aiError && (
             <div className="p-3 rounded-xl bg-shuiro-light border border-shuiro text-xs text-shuiro font-medium">
               {aiError}
+            </div>
+          )}
+
+          {/* ★未参拝時：最上部にホトカミ・Instagram・Googleマップ経路案内を配置（スクロール不要で即確認） */}
+          {!isVisited && !photoDataUrl && (
+            <div className="rounded-2xl bg-washi border-2 border-kin/70 p-3.5 shadow-sm space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="font-serif font-black text-sm text-sumi flex items-center gap-1.5">
+                  <Search className="w-4 h-4 text-shuiro" />
+                  行く前に御朱印・場所を確認
+                </h3>
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-shuiro/10 text-shuiro font-bold">
+                  📍{extractSpotAreaKeywords(spot).areaLabel}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {realGoshuinLinks.map((link) => (
+                  <a
+                    key={link.id}
+                    href={link.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2.5 rounded-xl border border-washi-border bg-washi-dark/70 hover:border-kin transition flex flex-col justify-between group"
+                  >
+                    <div className="flex items-center justify-between gap-1 mb-1">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${link.badgeColor}`}
+                      >
+                        {link.label}
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5 text-sumi-muted group-hover:text-shuiro shrink-0" />
+                    </div>
+                    <p className="text-[11px] font-serif font-bold text-sumi leading-snug">
+                      {link.subLabel}
+                    </p>
+                  </a>
+                ))}
+              </div>
+
+              <div className="pt-1 border-t border-washi-border flex items-center justify-between gap-2 text-[11px] text-sumi-muted">
+                <span className="flex items-center gap-1 min-w-0 truncate">
+                  <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                  <span className="truncate">{spot.address || '所在地情報'}</span>
+                </span>
+                <a
+                  href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                    `${spot.name} ${spot.address || ''}`
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-shuiro text-washi font-bold shrink-0 hover:opacity-90 text-[11px] whitespace-nowrap"
+                >
+                  Googleマップ <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
             </div>
           )}
 
@@ -891,46 +990,48 @@ export default function SpotBottomSheet({
             )}
           </div>
 
-          {/* ホトカミ公式Web・Instagram限定で「実際にもらえる御朱印」を確認するセクション（地域指定・同名混入防止） */}
-          <div className="rounded-2xl bg-washi border-2 border-kin/60 p-4 shadow-sm space-y-2.5">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <h3 className="font-serif font-black text-sm text-sumi flex items-center gap-1.5">
-                <Search className="w-4 h-4 text-shuiro" />
-                ホトカミ・Instagramで御朱印を確認
-              </h3>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-shuiro/10 text-shuiro font-bold">
-                📍{extractSpotAreaKeywords(spot).areaLabel}で同名除外
-              </span>
-            </div>
+          {/* 参拝済み時：自分の御朱印の下にホトカミ公式Web・Instagram確認カードを配置 */}
+          {(isVisited || photoDataUrl) && (
+            <div className="rounded-2xl bg-washi border-2 border-kin/60 p-4 shadow-sm space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="font-serif font-black text-sm text-sumi flex items-center gap-1.5">
+                  <Search className="w-4 h-4 text-shuiro" />
+                  ホトカミ・Instagramで御朱印を確認
+                </h3>
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-shuiro/10 text-shuiro font-bold">
+                  📍{extractSpotAreaKeywords(spot).areaLabel}で同名除外
+                </span>
+              </div>
 
-            <p className="text-[11px] text-sumi-muted leading-relaxed">
-              ホトカミは所在地（{extractSpotAreaKeywords(spot).areaLabel}）を自動付与して同名神社を除外、Instagramはハッシュタグへ直接移動します。
-            </p>
+              <p className="text-[11px] text-sumi-muted leading-relaxed">
+                ホトカミは所在地（{extractSpotAreaKeywords(spot).areaLabel}）を自動付与して同名神社を除外、Instagramはハッシュタグへ直接移動します。
+              </p>
 
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              {realGoshuinLinks.map((link) => (
-                <a
-                  key={link.id}
-                  href={link.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-3 rounded-xl border border-washi-border bg-washi-dark/70 hover:border-kin transition flex flex-col justify-between group"
-                >
-                  <div className="flex items-center justify-between gap-1 mb-1.5">
-                    <span
-                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${link.badgeColor}`}
-                    >
-                      {link.label}
-                    </span>
-                    <ExternalLink className="w-3.5 h-3.5 text-sumi-muted group-hover:text-shuiro shrink-0" />
-                  </div>
-                  <p className="text-[11px] font-serif font-bold text-sumi leading-snug">
-                    {link.subLabel}
-                  </p>
-                </a>
-              ))}
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                {realGoshuinLinks.map((link) => (
+                  <a
+                    key={link.id}
+                    href={link.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-3 rounded-xl border border-washi-border bg-washi-dark/70 hover:border-kin transition flex flex-col justify-between group"
+                  >
+                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${link.badgeColor}`}
+                      >
+                        {link.label}
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5 text-sumi-muted group-hover:text-shuiro shrink-0" />
+                    </div>
+                    <p className="text-[11px] font-serif font-bold text-sumi leading-snug">
+                      {link.subLabel}
+                    </p>
+                  </a>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Gemini 3.8 Flash + Google検索による「実在御朱印レポート＆寺社深掘り調査」 */}
           <div className="space-y-2.5">

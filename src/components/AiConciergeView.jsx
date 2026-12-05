@@ -19,8 +19,11 @@ import {
   Cpu,
   CheckSquare,
   Square,
-  RefreshCw
+  RefreshCw,
+  NotebookPen,
+  Check
 } from 'lucide-react';
+import { emitToast } from '../utils/toast.js';
 import {
   generateAiPilgrimageRoute,
   generateFavoritePrefectureRoute,
@@ -106,6 +109,26 @@ export default function AiConciergeView({
 
   // ルート計算に含めるスポットIDの選択セット（デフォルトは選択中の県の全お気に入り）
   const [checkedSpotIds, setCheckedSpotIds] = useState(new Set());
+  const [onlyUnvisitedFavs, setOnlyUnvisitedFavs] = useState(false);
+  const [editingFavMemoId, setEditingFavMemoId] = useState(null);
+  const [editingFavMemoText, setEditingFavMemoText] = useState('');
+
+  const visiblePrefFavorites = useMemo(
+    () =>
+      onlyUnvisitedFavs
+        ? currentPrefFavorites.filter((f) => !visitMap[f.spotId]?.visited)
+        : currentPrefFavorites,
+    [currentPrefFavorites, onlyUnvisitedFavs, visitMap]
+  );
+
+  const handleSaveInlineFavMemo = async (fav) => {
+    await saveFavoriteSpot(
+      { ...fav, id: fav.spotId },
+      { memo: editingFavMemoText.trim() }
+    );
+    setEditingFavMemoId(null);
+    emitToast('行く前メモを保存しました（共有中）');
+  };
 
   useEffect(() => {
     setCheckedSpotIds(new Set(currentPrefFavorites.map((f) => f.spotId)));
@@ -547,15 +570,26 @@ export default function AiConciergeView({
 
                 {/* 選択した都道府県のお気に入り神社リスト */}
                 <div className="rounded-xl bg-washi-dark/70 border border-kin/40 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
                     <span className="font-serif font-bold text-sumi flex items-center gap-1 min-w-0 truncate">
                       <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
                       <span className="truncate">
-                        {selectedPrefecture}のお気に入り（{currentPrefFavorites.length}社寺）
+                        {selectedPrefecture}のお気に入り（{visiblePrefFavorites.length}社寺）
                       </span>
                     </span>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {onShowPrefectureFavoritesOnMap && currentPrefFavorites.length > 0 && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setOnlyUnvisitedFavs((v) => !v)}
+                        className={`px-2 py-0.5 rounded-lg text-[10px] font-serif font-bold border transition whitespace-nowrap ${
+                          onlyUnvisitedFavs
+                            ? 'bg-shuiro text-washi border-shuiro'
+                            : 'bg-washi text-sumi-muted border-washi-border hover:text-sumi'
+                        }`}
+                      >
+                        {onlyUnvisitedFavs ? '✓ 未参拝のみ' : '未参拝のみ'}
+                      </button>
+                      {onShowPrefectureFavoritesOnMap && visiblePrefFavorites.length > 0 && (
                         <button
                           type="button"
                           onClick={() => onShowPrefectureFavoritesOnMap(selectedPrefecture)}
@@ -569,126 +603,193 @@ export default function AiConciergeView({
                       <button
                         type="button"
                         onClick={() => {
-                          if (checkedSpotIds.size === currentPrefFavorites.length) {
+                          if (checkedSpotIds.size === visiblePrefFavorites.length) {
                             setCheckedSpotIds(new Set());
                           } else {
                             setCheckedSpotIds(
-                              new Set(currentPrefFavorites.map((f) => f.spotId))
+                              new Set(visiblePrefFavorites.map((f) => f.spotId))
                             );
                           }
                         }}
                         className="text-[10px] font-serif font-bold text-shuiro hover:underline whitespace-nowrap"
                       >
-                        {checkedSpotIds.size === currentPrefFavorites.length
-                          ? 'すべて選択解除'
-                          : 'すべて選択'}
+                        {checkedSpotIds.size === visiblePrefFavorites.length
+                          ? '全解除'
+                          : '全選択'}
                       </button>
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
-                    {currentPrefFavorites.map((fav) => {
-                      const isChecked = checkedSpotIds.has(fav.spotId);
-                      const isVisited = Boolean(visitMap[fav.spotId]?.visited);
-                      return (
-                        <div
-                          key={fav.spotId}
-                          className={`p-2 rounded-xl border transition flex items-center justify-between gap-2 ${
-                            isChecked
-                              ? 'bg-washi border-kin shadow-sm'
-                              : 'bg-washi/50 border-washi-border opacity-70'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => toggleCheckSpot(fav.spotId)}
-                            className="text-shuiro shrink-0"
-                            title="ルート計算に含める"
-                          >
-                            {isChecked ? (
-                              <CheckSquare className="w-4 h-4 text-shuiro" />
-                            ) : (
-                              <Square className="w-4 h-4 text-sumi-muted" />
-                            )}
-                          </button>
-
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                    {visiblePrefFavorites.length === 0 ? (
+                      <p className="text-[11px] text-sumi-muted text-center py-3">
+                        この県の未参拝お気に入りはありません 🎉
+                      </p>
+                    ) : (
+                      visiblePrefFavorites.map((fav) => {
+                        const isChecked = checkedSpotIds.has(fav.spotId);
+                        const isVisited = Boolean(visitMap[fav.spotId]?.visited);
+                        const isEditingMemo = editingFavMemoId === fav.spotId;
+                        return (
                           <div
-                            onClick={() =>
-                              onSelectSpotOnMap({
-                                ...fav,
-                                id: fav.spotId
-                              })
-                            }
-                            className="min-w-0 flex-1 cursor-pointer"
+                            key={fav.spotId}
+                            className={`p-2 rounded-xl border transition space-y-1.5 ${
+                              isChecked
+                                ? 'bg-washi border-kin shadow-sm'
+                                : 'bg-washi/50 border-washi-border opacity-75'
+                            }`}
                           >
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span
-                                className={`px-1.5 py-0.2 rounded text-[9px] font-bold text-washi ${
-                                  fav.type === 'temple' ? 'bg-tera' : 'bg-shuiro'
-                                }`}
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleCheckSpot(fav.spotId)}
+                                className="text-shuiro shrink-0"
+                                title="ルート計算に含める"
                               >
-                                {fav.type === 'temple' ? '寺院' : '神社'}
-                              </span>
-                              <span className="font-serif font-bold text-xs text-sumi truncate">
-                                {fav.name}
-                              </span>
-                              {isVisited && (
-                                <span className="text-[9px] px-1.5 py-0.2 rounded bg-shuiro/10 text-shuiro font-bold">
-                                  参拝済
-                                </span>
-                              )}
+                                {isChecked ? (
+                                  <CheckSquare className="w-4 h-4 text-shuiro" />
+                                ) : (
+                                  <Square className="w-4 h-4 text-sumi-muted" />
+                                )}
+                              </button>
+
+                              <div
+                                onClick={() =>
+                                  onSelectSpotOnMap({
+                                    ...fav,
+                                    id: fav.spotId
+                                  })
+                                }
+                                className="min-w-0 flex-1 cursor-pointer"
+                              >
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded text-[9px] font-bold text-washi ${
+                                      fav.type === 'temple' ? 'bg-tera' : 'bg-shuiro'
+                                    }`}
+                                  >
+                                    {fav.type === 'temple' ? '寺院' : '神社'}
+                                  </span>
+                                  <span className="font-serif font-bold text-xs text-sumi truncate">
+                                    {fav.name}
+                                  </span>
+                                  {isVisited && (
+                                    <span className="text-[9px] px-1.5 py-0.2 rounded bg-shuiro/10 text-shuiro font-bold">
+                                      参拝済
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-sumi-muted truncate mt-0.5">
+                                  {fav.address}
+                                </p>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEditingMemo) {
+                                      setEditingFavMemoId(null);
+                                    } else {
+                                      setEditingFavMemoId(fav.spotId);
+                                      setEditingFavMemoText(fav.memo || '');
+                                    }
+                                  }}
+                                  className={`p-1.5 rounded-lg text-[10px] transition ${
+                                    fav.memo || isEditingMemo
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                      : 'bg-washi-dark text-sumi-muted hover:text-sumi'
+                                  }`}
+                                  title="行く前メモ（受付時間・駐車場など）を編集"
+                                >
+                                  <NotebookPen className="w-3 h-3" />
+                                </button>
+
+                                <select
+                                  value={fav.prefecture || selectedPrefecture}
+                                  onChange={(e) => {
+                                    saveFavoriteSpot(
+                                      { ...fav, id: fav.spotId },
+                                      { prefecture: e.target.value }
+                                    );
+                                    emitToast(`登録県を「${e.target.value}」に変更しました`);
+                                  }}
+                                  className="rounded border border-kin/40 bg-washi px-1 py-0.5 text-[10px] font-serif text-sumi"
+                                  title="所属する都道府県を変更"
+                                >
+                                  {ALL_PREFECTURES.map((p) => (
+                                    <option key={p} value={p}>
+                                      {p}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSelectSpotOnMap({
+                                      ...fav,
+                                      id: fav.spotId
+                                    })
+                                  }
+                                  className="p-1.5 rounded-lg bg-sumi text-kin text-[10px]"
+                                  title="マップ上で見る"
+                                >
+                                  <MapPin className="w-3 h-3" />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await removeFavoriteSpot(fav.spotId);
+                                    emitToast(`「${fav.name}」をお気に入りから解除しました`);
+                                  }}
+                                  className="p-1.5 rounded-lg bg-shuiro/10 text-shuiro hover:bg-shuiro hover:text-washi transition"
+                                  title="お気に入りから削除"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
                             </div>
-                            <p className="text-[10px] text-sumi-muted truncate mt-0.5">
-                              {fav.address}
-                            </p>
+
+                            {isEditingMemo ? (
+                              <div className="flex items-center gap-1.5 pl-6">
+                                <input
+                                  type="text"
+                                  value={editingFavMemoText}
+                                  onChange={(e) => setEditingFavMemoText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSaveInlineFavMemo(fav);
+                                  }}
+                                  placeholder="例: 受付9-16時 / 駐車場無料 / 切り絵御朱印"
+                                  className="flex-1 min-w-0 w-0 rounded-lg border border-amber-400 bg-washi px-2 py-1 text-[11px] text-sumi focus:outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveInlineFavMemo(fav)}
+                                  className="px-2 py-1 rounded-lg bg-amber-500 text-white text-[10px] font-bold flex items-center gap-0.5 shrink-0"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>保存</span>
+                                </button>
+                              </div>
+                            ) : fav.memo ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingFavMemoId(fav.spotId);
+                                  setEditingFavMemoText(fav.memo || '');
+                                }}
+                                className="ml-6 text-left text-[10px] text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-0.5 block max-w-[calc(100%-1.5rem)] truncate"
+                              >
+                                📝 {fav.memo}
+                              </button>
+                            ) : null}
                           </div>
-
-                          <div className="flex items-center gap-1 shrink-0">
-                            {/* 都道府県の変更セレクト（誤判定時にも手動変更可能） */}
-                            <select
-                              value={fav.prefecture || selectedPrefecture}
-                              onChange={(e) =>
-                                saveFavoriteSpot(
-                                  { ...fav, id: fav.spotId },
-                                  { prefecture: e.target.value }
-                                )
-                              }
-                              className="rounded border border-kin/40 bg-washi px-1 py-0.5 text-[10px] font-serif text-sumi"
-                              title="所属する都道府県を変更"
-                            >
-                              {ALL_PREFECTURES.map((p) => (
-                                <option key={p} value={p}>
-                                  {p}
-                                </option>
-                              ))}
-                            </select>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onSelectSpotOnMap({
-                                  ...fav,
-                                  id: fav.spotId
-                                })
-                              }
-                              className="p-1.5 rounded-lg bg-sumi text-kin text-[10px]"
-                              title="Googleマップ上で見る"
-                            >
-                              <MapPin className="w-3 h-3" />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => removeFavoriteSpot(fav.spotId)}
-                              className="p-1.5 rounded-lg bg-shuiro/10 text-shuiro hover:bg-shuiro hover:text-washi transition"
-                              title="お気に入りから削除"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })
+                    )}
                   </div>
                 </div>
               </div>
