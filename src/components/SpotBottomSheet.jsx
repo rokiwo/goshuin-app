@@ -904,7 +904,7 @@ export default function SpotBottomSheet({
             </div>
 
             <p className="text-[11px] text-sumi-muted leading-relaxed">
-              全国の同名神社が混ざらないよう、所在地（{extractSpotAreaKeywords(spot).areaLabel}）を自動付与してホトカミ公式Web・Instagramで検索します。
+              ホトカミは所在地（{extractSpotAreaKeywords(spot).areaLabel}）を自動付与して同名神社を除外、Instagramはハッシュタグへ直接移動します。
             </p>
 
             <div className="grid grid-cols-2 gap-2 pt-1">

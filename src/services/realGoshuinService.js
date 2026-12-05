@@ -27,14 +27,13 @@ export function extractSpotAreaKeywords(spot = {}) {
 }
 
 /**
- * ホトカミ公式Web（name + location + goshuin=1）と Instagram（地域指定）の2つだけに絞った確認リンクを生成
+ * ホトカミ公式Web（name + location + goshuin=1）と Instagram（#寺社名ハッシュタグ直遷移）の2リンクを生成
  */
 export function buildRealGoshuinLinks(spot) {
   const cleanName = (spot?.name || '').replace(/（.*?）|\(.*?\)|\s+/g, '');
   const { prefecture, city, areaLabel } = extractSpotAreaKeywords(spot);
-  const locToken = city || prefecture;
   const hotokamiLocation = `${prefecture}${city}`.trim();
-  const instaKeyword = [cleanName, locToken, '御朱印'].filter(Boolean).join(' ');
+  const instaTag = cleanName.replace(/[・･／/!！?？「」『』【】、。,.\s#＃]/g, '');
 
   const hotokamiParams = new URLSearchParams();
   if (cleanName) hotokamiParams.set('name', cleanName);
@@ -52,10 +51,8 @@ export function buildRealGoshuinLinks(spot) {
     {
       id: 'instagram',
       label: 'Instagram',
-      subLabel: `「${instaKeyword}」で同名除外検索`,
-      url: `https://www.instagram.com/explore/search/keyword/?q=${encodeURIComponent(
-        instaKeyword
-      )}`,
+      subLabel: `#${instaTag} の投稿を開く`,
+      url: `https://www.instagram.com/explore/tags/${encodeURIComponent(instaTag)}/`,
       badgeColor: 'bg-gradient-to-r from-pink-600 via-rose-500 to-amber-500 text-white'
     }
   ];
