@@ -111,6 +111,9 @@ export default function SpotBottomSheet({
 
   const [justStamped, setJustStamped] = useState(false);
   const [memoText, setMemoText] = useState('');
+  const isMemoDirtyRef = useRef(false);
+  const memoTextRef = useRef('');
+  memoTextRef.current = memoText;
   const [favMemoText, setFavMemoText] = useState('');
   const [isSavingFavMemo, setIsSavingFavMemo] = useState(false);
   const [visitedDateText, setVisitedDateText] = useState('');
@@ -142,7 +145,9 @@ export default function SpotBottomSheet({
   const aiPhotoAnalysis = activeRecord?.aiPhotoAnalysis || null;
   const isShrine = spot?.type === 'shrine';
 
+  // 対象レコード（spotId）が切り替わったときにフォーム全体を初期化
   useEffect(() => {
+    isMemoDirtyRef.current = false;
     setMemoText(activeRecord?.memo || '');
     setGroupNameText(activeRecord?.groupName || '');
     setSelectedBookId(activeRecord?.bookId || '');
@@ -154,7 +159,28 @@ export default function SpotBottomSheet({
     setVisitedDateText(activeRecord?.visitedDate || todayStr);
     setJustStamped(false);
     setAiError('');
-  }, [activeRecord?.spotId, activeRecord?.memo, activeRecord?.visitedDate, activeRecord?.groupName, activeRecord?.bookId]);
+  }, [activeRecord?.spotId, spot?.id]);
+
+  // 編集中でない場合のみ外部更新（同期等）のメモを反映（御朱印帳・グループ変更で入力中メモが巻き戻る不具合を防止）
+  useEffect(() => {
+    if (!isMemoDirtyRef.current) {
+      setMemoText(activeRecord?.memo || '');
+    }
+  }, [activeRecord?.memo]);
+
+  useEffect(() => {
+    setGroupNameText(activeRecord?.groupName || '');
+  }, [activeRecord?.groupName]);
+
+  useEffect(() => {
+    setSelectedBookId(activeRecord?.bookId || '');
+  }, [activeRecord?.bookId]);
+
+  useEffect(() => {
+    if (activeRecord?.visitedDate) {
+      setVisitedDateText(activeRecord.visitedDate);
+    }
+  }, [activeRecord?.visitedDate]);
 
   useEffect(() => {
     setFavMemoText(favoriteRecord?.memo || '');
@@ -192,11 +218,12 @@ export default function SpotBottomSheet({
     const updated = await saveVisitRecord(currentSpotTarget, {
       visited: nextVisited,
       visitedDate: visitedDateText,
-      memo: memoText,
+      memo: memoText.trim(),
       groupName: groupNameText.trim(),
       bookId: selectedBookId,
       placeId: spot.id
     });
+    isMemoDirtyRef.current = false;
     if (onSaved) onSaved(updated);
   };
 
@@ -262,11 +289,12 @@ export default function SpotBottomSheet({
     const updated = await saveVisitRecord(currentSpotTarget, {
       visited: true,
       visitedDate: formatted,
-      memo: memoText,
+      memo: memoText.trim(),
       groupName: groupNameText.trim(),
       bookId: selectedBookId,
       placeId: spot.id
     });
+    isMemoDirtyRef.current = false;
     if (onSaved) onSaved(updated);
   };
 
@@ -285,11 +313,12 @@ export default function SpotBottomSheet({
         visited: true,
         visitedDate: visitedDateText,
         photoDataUrl: base64Url,
-        memo: memoText,
+        memo: memoText.trim(),
         groupName: groupNameText.trim(),
         bookId: selectedBookId,
         placeId: spot.id
       });
+      isMemoDirtyRef.current = false;
       emitToast(`「${spot.name}」の御朱印写真を登録しました`);
       if (onSaved) onSaved(updated);
     } catch (error) {
@@ -328,9 +357,16 @@ export default function SpotBottomSheet({
   };
 
   // 参拝メモ・所属グループ・御朱印帳の保存
-  const handleSaveMemoAndMeta = async (customMemo) => {
-    const targetText = typeof customMemo === 'string' ? customMemo : memoText.trim();
+  const handleSaveMemoAndMeta = async (customMemo, { silent = false } = {}) => {
+    const targetText =
+      typeof customMemo === 'string' ? customMemo.trim() : memoTextRef.current.trim();
+    const prevSavedMemo = (activeRecord?.memo || '').trim();
+    if (silent && targetText === prevSavedMemo) {
+      isMemoDirtyRef.current = false;
+      return;
+    }
     setIsSavingMemo(true);
+    isMemoDirtyRef.current = false;
     const updated = await saveVisitRecord(currentSpotTarget, {
       visited: isVisited || Boolean(targetText) || Boolean(photoDataUrl),
       visitedDate: visitedDateText,
@@ -340,8 +376,22 @@ export default function SpotBottomSheet({
       placeId: spot.id
     });
     setTimeout(() => setIsSavingMemo(false), 600);
-    emitToast('参拝メモを保存しました');
+    if (!silent) {
+      emitToast('参拝メモを保存しました');
+    }
     if (onSaved) onSaved(updated);
+  };
+
+  // シートを閉じる際に未保存の参拝メモがあれば自動保存してから閉じる
+  const handleCloseSheet = () => {
+    if (isMemoDirtyRef.current) {
+      const latestMemo = memoTextRef.current.trim();
+      const prevSavedMemo = (activeRecord?.memo || '').trim();
+      if (latestMemo !== prevSavedMemo) {
+        handleSaveMemoAndMeta(latestMemo, { silent: false }).catch(() => {});
+      }
+    }
+    onClose();
   };
 
   // お気に入り「行く前メモ」の保存（夫婦共有）
@@ -420,8 +470,8 @@ export default function SpotBottomSheet({
 
   return (
     <div className="fixed inset-0 z-40 flex items-end justify-center bg-sumi/60 backdrop-blur-[2px] transition-opacity">
-      {/* 背景タップで閉じる */}
-      <div className="absolute inset-0" onClick={onClose} />
+      {/* 背景タップで閉じる（未保存メモは自動保存） */}
+      <div className="absolute inset-0" onClick={handleCloseSheet} />
 
       {/* ボトムシート本体（スマホ幅最適化） */}
       <div className="relative z-10 w-full max-w-[430px] max-h-[89vh] safe-modal-sheet washi-pattern rounded-t-3xl border-t-2 border-kin shadow-2xl flex flex-col animate-slide-up overflow-hidden">
@@ -500,7 +550,7 @@ export default function SpotBottomSheet({
 
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleCloseSheet}
                 className="flex items-center gap-1 px-2.5 py-1 rounded-xl bg-sumi/10 hover:bg-sumi/20 text-sumi text-[11px] font-serif font-bold transition active:scale-95 border border-sumi/20 whitespace-nowrap"
                 title="閉じる"
               >
@@ -866,9 +916,13 @@ export default function SpotBottomSheet({
               <select
                 value={selectedBookId}
                 onChange={(e) => {
-                  setSelectedBookId(e.target.value);
+                  const nextBookId = e.target.value;
+                  setSelectedBookId(nextBookId);
+                  const extra = isMemoDirtyRef.current ? { memo: memoTextRef.current.trim() } : {};
+                  if (isMemoDirtyRef.current) isMemoDirtyRef.current = false;
                   saveVisitRecord(currentSpotTarget, {
-                    bookId: e.target.value
+                    bookId: nextBookId,
+                    ...extra
                   }).then((u) => onSaved && onSaved(u));
                 }}
                 className="w-full rounded-xl border border-kin/40 bg-washi px-3 py-1.5 text-xs font-serif font-bold text-sumi focus:outline-none focus:border-shuiro"
@@ -1212,7 +1266,7 @@ export default function SpotBottomSheet({
             </div>
           </div>
 
-          {/* 参拝メモ入力欄 */}
+          {/* 参拝メモ入力欄（入力後フォーカスアウト／閉じる時も自動保存） */}
           <div className="space-y-2 pb-2">
             <label className="font-serif font-bold text-sm text-sumi flex items-center gap-1.5">
               <NotebookPen className="w-4 h-4 text-kin-dark" />
@@ -1222,7 +1276,21 @@ export default function SpotBottomSheet({
               <input
                 type="text"
                 value={memoText}
-                onChange={(e) => setMemoText(e.target.value)}
+                onChange={(e) => {
+                  isMemoDirtyRef.current = true;
+                  setMemoText(e.target.value);
+                }}
+                onBlur={() => {
+                  if (isMemoDirtyRef.current) {
+                    handleSaveMemoAndMeta(memoTextRef.current, { silent: false });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                    handleSaveMemoAndMeta(memoTextRef.current, { silent: false });
+                  }
+                }}
                 placeholder="例：明石海峡の景色が最高でした！限定御朱印を拝受"
                 className="flex-1 min-w-0 w-0 rounded-xl border border-washi-border bg-washi px-3 py-2 text-xs text-sumi focus:outline-none focus:border-kin"
               />
@@ -1245,7 +1313,7 @@ export default function SpotBottomSheet({
           {/* 前の画面（マップ）に戻るボタン */}
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseSheet}
             className="w-full py-2.5 rounded-2xl bg-sumi text-washi hover:bg-sumi-light font-serif font-bold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition shadow"
           >
             <ChevronLeft className="w-3.5 h-3.5 text-kin" />

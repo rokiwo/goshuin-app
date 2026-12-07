@@ -696,32 +696,121 @@ async function runSingleCoupleSync(customPasscode = null) {
     writePendingDeletedFavs(latestPendingDel);
   }
 
-  // 9. クラウド側で削除済みのIDがあれば端末内からも削除（同期中に再追加された新しいデータは保護）
-  const deletedSpotIds = Object.keys(deletedMap);
-  if (deletedSpotIds.length > 0) {
-    await db.visits.bulkDelete(deletedSpotIds);
-  }
-  const deletedBookIds = Object.keys(deletedBooksMap);
-  if (deletedBookIds.length > 0) {
-    await db.books.bulkDelete(deletedBookIds);
-  }
-  const deletedFavoriteIds = Object.keys(deletedFavoritesMap).filter((id) => !favoritesMap[id]);
-  if (deletedFavoriteIds.length > 0) {
-    await db.favorites.bulkDelete(deletedFavoriteIds);
+  // 9〜10. 同期通信（数秒かかる）の間にユーザーが新しく保存したメモ・写真・お気に入りを
+  // 古いスナップショットで絶対に上書き消滅させないよう、直前のローカルDBとタイムスタンプ比較してから反映する
+  const latestLocalVisits = await db.visits.toArray();
+  const latestLocalVisitMap = new Map(latestLocalVisits.map((v) => [v.spotId, v]));
+  const latestLocalBooks = await db.books.toArray();
+  const latestLocalBookMap = new Map(latestLocalBooks.map((b) => [b.id, b]));
+  const latestLocalFavs = await db.favorites.toArray();
+  const latestLocalFavMap = new Map(latestLocalFavs.map((f) => [f.spotId, f]));
+
+  let localMutatedDuringSync = false;
+
+  // 9. クラウド側で削除済みのIDをローカルから削除（同期中に新しく再登録・更新されたレコードは保護）
+  const safeDeleteVisitIds = Object.entries(deletedMap)
+    .filter(([id, delIso]) => {
+      if (visitsMap[id]) return false;
+      const latest = latestLocalVisitMap.get(id);
+      if (!latest) return false;
+      const localTime = latest.updatedAt || latest.visitedAt || '';
+      if (localTime && delIso && localTime > delIso) {
+        localMutatedDuringSync = true;
+        return false;
+      }
+      return true;
+    })
+    .map(([id]) => id);
+  if (safeDeleteVisitIds.length > 0) {
+    await db.visits.bulkDelete(safeDeleteVisitIds);
   }
 
-  // 10. 統合済みの全データをスマホ内IndexedDBへ反映
+  const safeDeleteBookIds = Object.entries(deletedBooksMap)
+    .filter(([id, delIso]) => {
+      if (booksMap[id]) return false;
+      const latest = latestLocalBookMap.get(id);
+      if (!latest) return false;
+      const localTime = latest.updatedAt || latest.createdAt || '';
+      if (localTime && delIso && localTime > delIso) {
+        localMutatedDuringSync = true;
+        return false;
+      }
+      return true;
+    })
+    .map(([id]) => id);
+  if (safeDeleteBookIds.length > 0) {
+    await db.books.bulkDelete(safeDeleteBookIds);
+  }
+
+  const safeDeleteFavoriteIds = Object.entries(deletedFavoritesMap)
+    .filter(([id, delIso]) => {
+      if (favoritesMap[id]) return false;
+      const latest = latestLocalFavMap.get(id);
+      if (!latest) return false;
+      const localTime = latest.updatedAt || latest.createdAt || '';
+      if (localTime && delIso && localTime > delIso) {
+        localMutatedDuringSync = true;
+        return false;
+      }
+      return true;
+    })
+    .map(([id]) => id);
+  if (safeDeleteFavoriteIds.length > 0) {
+    await db.favorites.bulkDelete(safeDeleteFavoriteIds);
+  }
+
+  // 10. 統合済みのデータをローカルIndexedDBへ反映（同期中にローカルで更新された新しいデータは上書きしない）
   const mergedVisitsList = Object.values(visitsMap);
-  if (mergedVisitsList.length > 0) {
-    await db.visits.bulkPut(mergedVisitsList);
+  const safeVisitsToPut = mergedVisitsList.filter((syncedRec) => {
+    const latest = latestLocalVisitMap.get(syncedRec.spotId);
+    if (!latest) return true;
+    const latestTime = latest.updatedAt || latest.visitedAt || '';
+    const syncedTime = syncedRec.updatedAt || syncedRec.visitedAt || '';
+    if (latestTime && syncedTime && latestTime > syncedTime) {
+      localMutatedDuringSync = true;
+      return false;
+    }
+    return true;
+  });
+  if (safeVisitsToPut.length > 0) {
+    await db.visits.bulkPut(safeVisitsToPut);
   }
+
   const mergedBooksList = Object.values(booksMap);
-  if (mergedBooksList.length > 0) {
-    await db.books.bulkPut(mergedBooksList);
+  const safeBooksToPut = mergedBooksList.filter((syncedBook) => {
+    const latest = latestLocalBookMap.get(syncedBook.id);
+    if (!latest) return true;
+    const latestTime = latest.updatedAt || latest.createdAt || '';
+    const syncedTime = syncedBook.updatedAt || syncedBook.createdAt || '';
+    if (latestTime && syncedTime && latestTime > syncedTime) {
+      localMutatedDuringSync = true;
+      return false;
+    }
+    return true;
+  });
+  if (safeBooksToPut.length > 0) {
+    await db.books.bulkPut(safeBooksToPut);
   }
+
   const mergedFavoritesList = Object.values(favoritesMap);
-  if (mergedFavoritesList.length > 0) {
-    await db.favorites.bulkPut(mergedFavoritesList);
+  const safeFavoritesToPut = mergedFavoritesList.filter((syncedFav) => {
+    const latest = latestLocalFavMap.get(syncedFav.spotId);
+    if (!latest) return true;
+    const latestTime = latest.updatedAt || latest.createdAt || '';
+    const syncedTime = syncedFav.updatedAt || syncedFav.createdAt || '';
+    if (latestTime && syncedTime && latestTime > syncedTime) {
+      localMutatedDuringSync = true;
+      return false;
+    }
+    return true;
+  });
+  if (safeFavoritesToPut.length > 0) {
+    await db.favorites.bulkPut(safeFavoritesToPut);
+  }
+
+  // 同期中にユーザーが新しいメモ等を保存していた場合、そのまま次回の同期を自動予約してクラウドにも確実に反映する
+  if (localMutatedDuringSync) {
+    pendingRerunAfterActive = true;
   }
 
   // 11. クラウド側にGemini APIキーがあり、このスマホにまだ未設定なら自動で引き継ぐ
