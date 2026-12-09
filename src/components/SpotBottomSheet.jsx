@@ -433,7 +433,7 @@ export default function SpotBottomSheet({
     }
     if (isFavMemoDirtyRef.current && favoriteRecord) {
       isFavMemoDirtyRef.current = false;
-      saveFavoriteSpot(spot, { memo: favMemoText.trim() }).catch(() => {});
+      saveFavoriteSpot({ ...spot, id: favoriteRecord.spotId || spot.id }, { memo: favMemoText.trim() }).catch(() => {});
     }
     onClose();
   };
@@ -447,7 +447,7 @@ export default function SpotBottomSheet({
     if (!spot?.id) return;
     setIsSavingFavMemo(true);
     isFavMemoDirtyRef.current = false;
-    await saveFavoriteSpot(spot, { memo: favMemoText.trim() });
+    await saveFavoriteSpot({ ...spot, id: favoriteRecord?.spotId || spot.id }, { memo: favMemoText.trim() });
     setTimeout(() => setIsSavingFavMemo(false), 600);
     emitToast('行く前メモを保存しました');
   };
@@ -551,6 +551,7 @@ export default function SpotBottomSheet({
         await saveFavoriteSpot(
           {
             ...spot,
+            id: favoriteRecord.spotId || spot.id,
             address: targetAddr,
             lat: geo.lat,
             lng: geo.lng,
@@ -653,7 +654,7 @@ export default function SpotBottomSheet({
                 type="button"
                 onClick={async () => {
                   if (favoriteRecord) {
-                    await removeFavoriteSpot(spot.id);
+                    await removeFavoriteSpot(favoriteRecord.spotId || spot.id);
                     emitToast(`「${spot.name}」をお気に入りから解除しました`);
                   } else {
                     await saveFavoriteSpot(spot);
@@ -710,7 +711,7 @@ export default function SpotBottomSheet({
                 <select
                   value={favoriteRecord.prefecture || extractPrefectureFromSpot(spot)}
                   onChange={(e) => {
-                    saveFavoriteSpot(spot, { prefecture: e.target.value });
+                    saveFavoriteSpot({ ...spot, id: favoriteRecord.spotId || spot.id }, { prefecture: e.target.value });
                     emitToast(`登録県を「${e.target.value}」に変更しました`);
                   }}
                   className="rounded-lg border border-amber-500/50 bg-washi px-2 py-0.5 text-xs font-serif font-bold text-sumi focus:outline-none"

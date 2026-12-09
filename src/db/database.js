@@ -99,7 +99,9 @@ function triggerBackgroundSync() {
  */
 export function getPlaceId(record) {
   if (!record) return '';
-  return record.placeId || record.spotId;
+  const raw = String(record.placeId || record.spotId || '');
+  const idx = raw.indexOf('__g');
+  return idx > 0 ? raw.slice(0, idx) : raw;
 }
 
 /**

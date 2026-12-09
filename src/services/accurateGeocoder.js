@@ -1,5 +1,6 @@
-// 国土地理院（GSI）住所検索APIを主軸とした高精度ジオコーディング＆既存座標自動補正サービス
-// ・明石フォールバック (34.6494, 134.9961) や座標欠損、住所と大きくズレたピンを番地レベルで正確に修復する
+// 国土地理院（GSI）住所検索APIを主軸とした高精度ジオコーディング＆既存座標高速自動補正サービス
+// ・明石フォールバック (34.6494, 134.9961) や座標欠損、住所と大きくズレたピンを並列処理で高速＆正確に修復
+// ・住所と矛盾するお気に入り県名（例: 兵庫県丹波市なのに三重県）も自動修復
 // ・失敗時にダミー座標は絶対に返さない（null を返す）
 
 import {
@@ -10,7 +11,7 @@ import {
 } from '../db/database.js';
 import { calcDistanceMeters } from './shrineSearchService.js';
 
-const VERIFIED_CACHE_KEY = 'goshuin_coord_verified_v1';
+const VERIFIED_CACHE_KEY = 'goshuin_coord_verified_v2';
 
 // 旧バージョンでジオコーディング失敗時に埋め込まれてしまった明石駅周辺のダミー座標
 const LEGACY_AKASHI_LAT = 34.6494;
@@ -18,39 +19,31 @@ const LEGACY_AKASHI_LNG = 134.9961;
 
 /**
  * 日本の住所文字列をジオコーディング向けに正規化
- * - 郵便番号除去、Wikipedia説明文除去（「〜にある神社」など）
- * - 全角数字・全角ハイフンを半角へ統一
- * - 「２７９ 279番地」のような重複番地を整理
  */
 export function normalizeJapaneseAddress(raw = '') {
   let s = String(raw || '').trim();
   if (!s) return '';
 
-  // 郵便番号を除去
   s = s.replace(/^〒\s*\d{3}[-ー−―‐ｰ－]?\d{4}\s*/, '');
-  // Wikipedia由来などの説明文（「にある神社」「の東山丘陵にある〜」等）を除去
-  s = s.replace(/(?:の[^市区町村]+)?にある(?:神社|寺院|高野山|真言宗|天台宗|曹洞宗|浄土|臨済|日蓮|仏教|社寺|お寺).*$/, '');
+  s = s.replace(
+    /(?:の[^市区町村]+)?にある(?:神社|寺院|高野山|真言宗|天台宗|曹洞宗|浄土|臨済|日蓮|仏教|社寺|お寺).*$/,
+    ''
+  );
   s = s.replace(/（Wikipedia.*?）|\(Wikipedia.*?\)/gi, '');
-  // 全角英数字→半角
   s = s.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
-  // 各種ハイフン・長音を半角ハイフンへ
   s = s.replace(/[−ー―‐ｰ－]/g, '-');
-  // 全角スペース→半角スペース
   s = s.replace(/\u3000/g, ' ');
-  // 重複番地（例: "地徳279 279番地" -> "地徳279"）
   s = s.replace(/(\d+)\s+\1番地?号?/g, '$1');
-  // 空白を詰める
   s = s.replace(/\s+/g, '').trim();
 
-  // 「日本」だけや県名だけの場合は詳細住所として不十分
   if (s === '日本' || ALL_PREFECTURES.includes(s)) return '';
   return s;
 }
 
 /**
- * 住所文字列から都道府県名を抽出（フルネーム一致）
+ * 住所文字列から明示的な都道府県名（フルネーム）を抽出
  */
-function detectPrefFromAddress(addr = '') {
+export function detectPrefFromAddress(addr = '') {
   const s = String(addr || '');
   let best = '';
   let bestIdx = Infinity;
@@ -64,9 +57,6 @@ function detectPrefFromAddress(addr = '') {
   return best;
 }
 
-/**
- * 番地・号レベルの情報を含む住所かどうか判定
- */
 function hasBanchiDetail(addr = '') {
   return /(?:[0-9]+丁目)?[0-9]+(?:-[0-9]+)*|[0-9]+番地?/.test(addr);
 }
@@ -82,7 +72,6 @@ export function isLegacyAkashiFallbackCoord(lat, lng, address = '') {
   if (distToAkashi > 80) return false;
 
   const addr = String(address || '');
-  // 本当に明石駅すぐ近く（明石公園・大明石町・本町・相生町・桜町・鍛治屋町・山下町・人丸町等）でない限りダミー扱い
   if (!addr) return true;
   if (!addr.includes('明石市')) return true;
   if (/(魚住|二見|大久保|江井島|西明石|朝霧|松江|林崎|藤江)/.test(addr)) return true;
@@ -105,8 +94,6 @@ async function fetchJsonWithTimeout(url, timeoutMs = 5500) {
 
 /**
  * GSI（国土地理院）住所検索APIで正確な緯度経度を取得
- * - 番地込み → 字除去 → 町丁目の順に段階照合
- * - 入力住所の都道府県と一致する候補を最優先
  */
 async function geocodeViaGsi(normAddr, expectedPref) {
   const withoutAza = normAddr.replace(/字[^0-9甲乙丙丁]+/g, '');
@@ -129,7 +116,6 @@ async function geocodeViaGsi(normAddr, expectedPref) {
     const data = await fetchJsonWithTimeout(url, 5500);
     if (!Array.isArray(data) || data.length === 0) continue;
 
-    // 都道府県一致を優先して最適候補を選択
     const validCandidates = data.filter((item) => {
       const coords = item?.geometry?.coordinates;
       if (!Array.isArray(coords) || coords.length < 2) return false;
@@ -147,7 +133,6 @@ async function geocodeViaGsi(normAddr, expectedPref) {
 
     if (validCandidates.length === 0) continue;
 
-    // 番地・号を含む最も具体的な一致を優先
     const best =
       validCandidates.find((c) => /[０-９0-9]+番/.test(c?.properties?.title || '')) ||
       validCandidates[0];
@@ -160,7 +145,11 @@ async function geocodeViaGsi(normAddr, expectedPref) {
       precision = 'banchi';
     } else if (stage === 'banchi' && /[一二三四五六七八九十０-９0-9]+丁目/.test(title)) {
       precision = 'town';
-    } else if (/(?:町|村|丁目|字|山|通|浜|島|丘|台|園|谷|里|川|原|森|林|野)/.test(title.replace(/^.+?[市区郡]/, ''))) {
+    } else if (
+      /(?:町|村|丁目|字|山|通|浜|島|丘|台|園|谷|里|川|原|森|林|野)/.test(
+        title.replace(/^.+?[市区郡]/, '')
+      )
+    ) {
       precision = 'town';
     }
 
@@ -177,12 +166,15 @@ async function geocodeViaGsi(normAddr, expectedPref) {
 }
 
 /**
- * フォールバック：OSM Nominatim（GSIで見つからない住所用）
+ * フォールバック：OSM Nominatim（GSIで見つからない住所や社寺名＋県名からの測位用）
  */
 async function geocodeViaNominatim(normAddr, spotName, expectedPref) {
-  const queries = [normAddr, spotName ? `${spotName} ${normAddr}` : ''].filter(
-    (q, idx, arr) => q && q.length >= 4 && arr.indexOf(q) === idx
-  );
+  const queries = [
+    normAddr,
+    spotName && normAddr ? `${spotName} ${normAddr}` : '',
+    spotName && expectedPref ? `${spotName} ${expectedPref}` : '',
+    spotName && !normAddr ? spotName : ''
+  ].filter((q, idx, arr) => q && q.length >= 2 && arr.indexOf(q) === idx);
 
   for (const q of queries) {
     const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=jp&q=${encodeURIComponent(
@@ -217,20 +209,25 @@ async function geocodeViaNominatim(normAddr, spotName, expectedPref) {
 }
 
 /**
- * 日本の住所から正確な緯度経度を算出する統一関数
+ * 日本の住所（または社寺名＋県名）から正確な緯度経度を算出する統一関数
  * - 国土地理院（GSI）住所検索APIを最優先
  * - ダミー座標は絶対に返さない
  */
-export async function geocodeJapaneseAddress(address, spotName = '') {
+export async function geocodeJapaneseAddress(address, spotName = '', fallbackPref = '') {
   const normAddr = normalizeJapaneseAddress(address);
-  if (!normAddr) return null;
-  const expectedPref = detectPrefFromAddress(normAddr);
+  const expectedPref =
+    detectPrefFromAddress(normAddr || address) ||
+    (fallbackPref && ALL_PREFECTURES.includes(fallbackPref) ? fallbackPref : '');
 
-  const gsiResult = await geocodeViaGsi(normAddr, expectedPref);
-  if (gsiResult) return gsiResult;
+  if (normAddr) {
+    const gsiResult = await geocodeViaGsi(normAddr, expectedPref);
+    if (gsiResult) return gsiResult;
+  }
 
-  const nomResult = await geocodeViaNominatim(normAddr, spotName, expectedPref);
-  if (nomResult) return nomResult;
+  if (normAddr || spotName) {
+    const nomResult = await geocodeViaNominatim(normAddr, spotName, expectedPref);
+    if (nomResult) return nomResult;
+  }
 
   return null;
 }
@@ -256,15 +253,25 @@ function writeVerifiedCache(cacheObj) {
   }
 }
 
+// 同時実行数を制限した並列実行ヘルパー（6並列で数十件を1〜2秒で完了）
+async function runWithConcurrency(items, limit, worker) {
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const current = items[idx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+
 let activeRepairPromise = null;
 
 /**
- * 既に保存されている参拝記録（db.visits）とお気に入り（db.favorites）の座標を住所と照合し、
- * 明石フォールバック座標・座標欠損・大きな位置ズレを国土地理院APIで正確に自動修復する
- *
- * @param {object} options
- * @param {boolean} options.forceAll - キャッシュを無視して全件再チェックするか
- * @returns {Promise<{fixedVisits:number, fixedFavorites:number, totalFixed:number, fixedNames:string[]}>}
+ * 既に保存されている参拝記録（db.visits）とお気に入り（db.favorites）の座標＆県名を高速並列チェックし、
+ * 1. 明石ダミー座標や座標欠損を最優先で即時修復（1秒以内にマップ反映）
+ * 2. 住所に明記された都道府県と食い違うお気に入り県名（例: 兵庫県丹波市なのに三重県）を自動修復
+ * 3. 番地・町丁と大きくズレている既存ピンを国土地理院APIの正確座標へ修復
  */
 export function repairMisplacedSpotCoordinates({ forceAll = false } = {}) {
   if (activeRepairPromise && !forceAll) {
@@ -277,26 +284,24 @@ export function repairMisplacedSpotCoordinates({ forceAll = false } = {}) {
     const verifiedCache = forceAll ? {} : readVerifiedCache();
     let cacheChanged = false;
 
-    // 同じ正規化住所は1回だけジオコーディングして使い回す
     const geocodeMemo = new Map();
-    const resolveAddr = async (addr, name) => {
+    const resolveAddr = async (addr, name, fallbackPref = '') => {
       const norm = normalizeJapaneseAddress(addr);
-      if (!norm) return null;
-      if (geocodeMemo.has(norm)) return geocodeMemo.get(norm);
-      const res = await geocodeJapaneseAddress(addr, name);
-      geocodeMemo.set(norm, res);
-      return res;
+      const memoKey = norm || `${name}|${fallbackPref}`;
+      if (!memoKey) return null;
+      if (geocodeMemo.has(memoKey)) return geocodeMemo.get(memoKey);
+      const p = geocodeJapaneseAddress(addr, name, fallbackPref);
+      geocodeMemo.set(memoKey, p);
+      return await p;
     };
 
     const shouldUpdateCoord = (curLat, curLng, addr, geo) => {
       if (!geo) return false;
       const lat = toFiniteCoord(curLat);
       const lng = toFiniteCoord(curLng);
-      // 1. 座標未設定 or 明石ダミー座標 → 無条件で修復
       if (lat === undefined || lng === undefined) return true;
       if (isLegacyAkashiFallbackCoord(lat, lng, addr)) return true;
 
-      // 2. 住所の都道府県と保存座標の都道府県が明らかに食い違っている場合（県境誤差を避けるため8km以上）
       const dist = calcDistanceMeters(lat, lng, geo.lat, geo.lng);
       const addrPref = detectPrefFromAddress(addr);
       const coordPref = extractPrefectureFromSpot({ address: '', lat, lng });
@@ -304,98 +309,125 @@ export function repairMisplacedSpotCoordinates({ forceAll = false } = {}) {
         return true;
       }
 
-      // 3. 番地一致（高精度）と 600m 以上ズレている場合は番地座標へ修正
       if (geo.precision === 'banchi' && dist > 600) return true;
-      // 4. 町丁目一致と 4km 以上ズレている場合は修正（町名のみの住所で1〜3km以内の実在社殿座標は壊さない）
       if (geo.precision === 'town' && dist > 4000) return true;
-      // 5. 市区町村一致と 12km 以上ズレている場合は修正
       if (geo.precision === 'city' && dist > 12000) return true;
-
       return false;
     };
 
     const nowIso = new Date().toISOString();
-    const fixedVisitRows = [];
-    const fixedFavRows = [];
+    let fixedVisitsCount = 0;
+    let fixedFavoritesCount = 0;
     const fixedNameSet = new Set();
 
-    // 1. 参拝記録をチェック
+    // タスク一覧を作成し、「破損・未測位（最優先）」と「通常検証」に分離
+    const urgentTasks = [];
+    const normalTasks = [];
+
     for (const rec of visits) {
       if (!rec?.spotId) continue;
       const addr = String(rec.address || '').trim();
       const norm = normalizeJapaneseAddress(addr);
-      if (!norm) continue;
-
       const cacheKey = `v:${rec.spotId}`;
-      const isBrokenCoord =
+      const isBroken =
         toFiniteCoord(rec.lat) === undefined ||
         toFiniteCoord(rec.lng) === undefined ||
         isLegacyAkashiFallbackCoord(rec.lat, rec.lng, addr);
 
-      if (!forceAll && !isBrokenCoord && verifiedCache[cacheKey] === norm) {
-        continue;
-      }
+      if (!norm && !isBroken) continue;
+      if (!forceAll && !isBroken && verifiedCache[cacheKey] === norm) continue;
 
-      const geo = await resolveAddr(addr, rec.name);
-      if (geo) {
-        if (shouldUpdateCoord(rec.lat, rec.lng, addr, geo)) {
-          fixedVisitRows.push({
-            ...rec,
-            lat: geo.lat,
-            lng: geo.lng,
-            updatedAt: nowIso
-          });
-          if (rec.name) fixedNameSet.add(rec.name);
-        }
-        verifiedCache[cacheKey] = norm;
-        cacheChanged = true;
-      }
+      const task = { kind: 'visit', rec, addr, norm, cacheKey, isBroken };
+      if (isBroken) urgentTasks.push(task);
+      else normalTasks.push(task);
     }
 
-    // 2. お気に入り記録をチェック
     for (const fav of favorites) {
       if (!fav?.spotId) continue;
       const addr = String(fav.address || '').trim();
       const norm = normalizeJapaneseAddress(addr);
-      if (!norm) continue;
-
       const cacheKey = `f:${fav.spotId}`;
-      const isBrokenCoord =
+      const explicitPref = detectPrefFromAddress(addr);
+      const hasWrongPref = Boolean(explicitPref && fav.prefecture && fav.prefecture !== explicitPref);
+      const isBroken =
         toFiniteCoord(fav.lat) === undefined ||
         toFiniteCoord(fav.lng) === undefined ||
-        isLegacyAkashiFallbackCoord(fav.lat, fav.lng, addr);
+        isLegacyAkashiFallbackCoord(fav.lat, fav.lng, addr) ||
+        hasWrongPref;
 
-      if (!forceAll && !isBrokenCoord && verifiedCache[cacheKey] === norm) {
-        continue;
-      }
+      if (!norm && !isBroken) continue;
+      if (!forceAll && !isBroken && verifiedCache[cacheKey] === norm) continue;
 
-      const geo = await resolveAddr(addr, fav.name);
-      if (geo) {
-        if (shouldUpdateCoord(fav.lat, fav.lng, addr, geo)) {
-          fixedFavRows.push({
-            ...fav,
-            lat: geo.lat,
-            lng: geo.lng,
-            updatedAt: nowIso
-          });
-          if (fav.name) fixedNameSet.add(fav.name);
-        }
-        verifiedCache[cacheKey] = norm;
-        cacheChanged = true;
-      }
+      const task = { kind: 'fav', rec: fav, addr, norm, cacheKey, isBroken, explicitPref, hasWrongPref };
+      if (isBroken) urgentTasks.push(task);
+      else normalTasks.push(task);
     }
 
-    if (fixedVisitRows.length > 0 || fixedFavRows.length > 0) {
-      await db.transaction('rw', db.visits, db.favorites, async () => {
-        if (fixedVisitRows.length > 0) {
-          await db.visits.bulkPut(fixedVisitRows);
+    const processBatch = async (tasks) => {
+      if (tasks.length === 0) return;
+      const visitUpdates = [];
+      const favUpdates = [];
+
+      await runWithConcurrency(tasks, 6, async (t) => {
+        const geo = await resolveAddr(
+          t.addr,
+          t.rec.name || '',
+          t.kind === 'fav' ? t.explicitPref || t.rec.prefecture : ''
+        );
+
+        let needsCoordUpdate = false;
+        if (geo && shouldUpdateCoord(t.rec.lat, t.rec.lng, t.addr, geo)) {
+          needsCoordUpdate = true;
         }
-        if (fixedFavRows.length > 0) {
-          await db.favorites.bulkPut(fixedFavRows);
+
+        if (t.kind === 'visit') {
+          if (needsCoordUpdate) {
+            visitUpdates.push({
+              ...t.rec,
+              lat: geo.lat,
+              lng: geo.lng,
+              updatedAt: nowIso
+            });
+            if (t.rec.name) fixedNameSet.add(t.rec.name);
+          }
+          if (geo && t.norm) {
+            verifiedCache[t.cacheKey] = t.norm;
+            cacheChanged = true;
+          }
+        } else {
+          if (needsCoordUpdate || t.hasWrongPref) {
+            favUpdates.push({
+              ...t.rec,
+              lat: needsCoordUpdate ? geo.lat : t.rec.lat,
+              lng: needsCoordUpdate ? geo.lng : t.rec.lng,
+              prefecture: t.hasWrongPref ? t.explicitPref : t.rec.prefecture,
+              updatedAt: nowIso
+            });
+            if (t.rec.name) fixedNameSet.add(t.rec.name);
+          }
+          if ((geo || t.hasWrongPref) && t.norm) {
+            verifiedCache[t.cacheKey] = t.norm;
+            cacheChanged = true;
+          }
         }
       });
 
-      // 夫婦クラウド共有中なら修復後の正確な座標をパートナー端末にも自動同期
+      if (visitUpdates.length > 0 || favUpdates.length > 0) {
+        await db.transaction('rw', db.visits, db.favorites, async () => {
+          if (visitUpdates.length > 0) await db.visits.bulkPut(visitUpdates);
+          if (favUpdates.length > 0) await db.favorites.bulkPut(favUpdates);
+        });
+        fixedVisitsCount += visitUpdates.length;
+        fixedFavoritesCount += favUpdates.length;
+      }
+    };
+
+    // Phase 1: 明石ダミー座標・欠損・県名ズレを最優先で即時修復（ここで即マップが更新される）
+    await processBatch(urgentTasks);
+    // Phase 2: 残りの既存データの座標ズレを並列検証
+    await processBatch(normalTasks);
+
+    if (fixedVisitsCount > 0 || fixedFavoritesCount > 0) {
       import('./coupleSyncService.js')
         .then((mod) => {
           if (mod && typeof mod.syncCoupleIfConnectedThrottled === 'function') {
@@ -410,9 +442,9 @@ export function repairMisplacedSpotCoordinates({ forceAll = false } = {}) {
     }
 
     return {
-      fixedVisits: fixedVisitRows.length,
-      fixedFavorites: fixedFavRows.length,
-      totalFixed: fixedVisitRows.length + fixedFavRows.length,
+      fixedVisits: fixedVisitsCount,
+      fixedFavorites: fixedFavoritesCount,
+      totalFixed: fixedVisitsCount + fixedFavoritesCount,
       fixedNames: Array.from(fixedNameSet)
     };
   };

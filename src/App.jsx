@@ -19,6 +19,7 @@ import { DEFAULT_CENTER } from './data/seedSpots.js';
 import { calcDistanceMeters, formatDistanceLabel } from './services/shrineSearchService.js';
 import {
   repairMisplacedSpotCoordinates,
+  detectPrefFromAddress,
   isLegacyAkashiFallbackCoord
 } from './services/accurateGeocoder.js';
 import { getGeminiApiKey } from './services/geminiService.js';
@@ -184,8 +185,11 @@ function AppContent({ activeTab, setActiveTab }) {
   }, [visitRecords]);
 
   // ★マイスポット一覧：「行ったことのある神社・お寺（参拝済）」と「お気に入り」のみから構築
-  // 周辺検索（Overpass/Wikipedia）や初期シードピンは一切混ぜない
+  // ・周辺検索（Overpass/Wikipedia）や初期シードピンは一切混ぜない
+  // ・同一社寺が参拝済とお気に入りで別IDになっていた場合も名前＋距離で統合し、取りこぼしや色ズレを防ぐ
   const mySpots = React.useMemo(() => {
+    const normName = (n = '') => String(n).replace(/（.*?）|\(.*?\)|\s+/g, '').trim();
+
     const attachLiveDistance = (spotObj) => {
       const lat = toFiniteCoord(spotObj.lat);
       const lng = toFiniteCoord(spotObj.lng);
@@ -220,6 +224,7 @@ function AppContent({ activeTab, setActiveTab }) {
       const rLng = toFiniteCoord(rec.lng);
       const rAddr = String(rec.address || '').trim();
       const rBroken = isLegacyAkashiFallbackCoord(rLat, rLng, rAddr);
+      const rPref = detectPrefFromAddress(rAddr) || extractPrefectureFromSpot(rec);
 
       const existing = byId.get(pid);
       if (!existing) {
@@ -227,66 +232,106 @@ function AppContent({ activeTab, setActiveTab }) {
           id: pid,
           name: rec.name || '名称未設定',
           type: rec.type || 'shrine',
-          denomination: rec.denomination || (rec.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
+          denomination:
+            rec.denomination || (rec.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
           address: rAddr,
-          prefecture: extractPrefectureFromSpot(rec),
-          lat: rBroken ? undefined : rLat,
-          lng: rBroken ? undefined : rLng,
+          prefecture: rPref,
+          lat: rLat,
+          lng: rLng,
+          isLegacyBroken: rBroken,
+          isVisited: true,
+          isFavorite: Boolean(favoriteMap[pid]),
+          favoriteSpotId: favoriteMap[pid] ? pid : '',
           description: 'マイ御朱印帳に登録された参拝スポットです。',
           sampleGoshuin: rec.sampleGoshuin || [],
           hasGoshuin: true,
           updatedAt: rec.updatedAt || rec.visitedAt || ''
         });
       } else {
-        // より詳細な住所や正常な座標を持つレコードがあれば優先して補完
         if ((!existing.address || rAddr.length > existing.address.length) && rAddr) {
           existing.address = rAddr;
-          existing.prefecture = extractPrefectureFromSpot({ ...rec, address: rAddr });
+          existing.prefecture = detectPrefFromAddress(rAddr) || extractPrefectureFromSpot({ ...rec, address: rAddr });
         }
         if (
-          (existing.lat === undefined || existing.lng === undefined) &&
+          (existing.lat === undefined || existing.lng === undefined || existing.isLegacyBroken) &&
           rLat !== undefined &&
           rLng !== undefined &&
           !rBroken
         ) {
           existing.lat = rLat;
           existing.lng = rLng;
+          existing.isLegacyBroken = false;
         }
       }
     }
 
-    // 2. お気に入り登録済みの社寺を統合
+    // 2. お気に入り登録済みの社寺を統合（ID一致、または同名＆600m以内の参拝済スポットと統合）
     for (const fav of favoriteRecords || []) {
       if (!fav || !fav.spotId) continue;
       const fLat = toFiniteCoord(fav.lat);
       const fLng = toFiniteCoord(fav.lng);
       const fAddr = String(fav.address || '').trim();
       const fBroken = isLegacyAkashiFallbackCoord(fLat, fLng, fAddr);
-      const fPref = fav.prefecture || extractPrefectureFromSpot(fav);
+      // 住所に都道府県が明記されていればそちらを優先（例: 兵庫県丹波市なのに三重県になっていた誤登録を解消）
+      const explicitAddrPref = detectPrefFromAddress(fAddr);
+      const fPref = explicitAddrPref || fav.prefecture || extractPrefectureFromSpot(fav);
 
-      const existing = byId.get(fav.spotId);
+      let existing = byId.get(fav.spotId);
+      if (!existing) {
+        const favNorm = normName(fav.name);
+        if (favNorm) {
+          for (const item of byId.values()) {
+            if (!item.isVisited) continue;
+            if (normName(item.name) !== favNorm) continue;
+            const samePref = item.prefecture === fPref || !fPref || fPref === '未分類';
+            const closeEnough =
+              item.lat !== undefined &&
+              item.lng !== undefined &&
+              fLat !== undefined &&
+              fLng !== undefined &&
+              calcDistanceMeters(item.lat, item.lng, fLat, fLng) <= 600;
+            if (closeEnough || (samePref && (item.isLegacyBroken || fBroken))) {
+              existing = item;
+              break;
+            }
+          }
+        }
+      }
+
       if (existing) {
-        if (fav.prefecture) existing.prefecture = fav.prefecture;
+        existing.isFavorite = true;
+        existing.favoriteSpotId = fav.spotId;
+        if (explicitAddrPref) {
+          existing.prefecture = explicitAddrPref;
+        } else if ((!existing.prefecture || existing.prefecture === '未分類') && fPref) {
+          existing.prefecture = fPref;
+        }
         if (!existing.address && fAddr) existing.address = fAddr;
         if (
-          (existing.lat === undefined || existing.lng === undefined) &&
+          (existing.lat === undefined || existing.lng === undefined || existing.isLegacyBroken) &&
           fLat !== undefined &&
           fLng !== undefined &&
           !fBroken
         ) {
           existing.lat = fLat;
           existing.lng = fLng;
+          existing.isLegacyBroken = false;
         }
       } else {
         byId.set(fav.spotId, {
           id: fav.spotId,
           name: fav.name || '名称未設定',
           type: fav.type || 'shrine',
-          denomination: fav.denomination || (fav.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
+          denomination:
+            fav.denomination || (fav.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
           address: fAddr || fPref || '',
           prefecture: fPref,
-          lat: fBroken ? undefined : fLat,
-          lng: fBroken ? undefined : fLng,
+          lat: fLat,
+          lng: fLng,
+          isLegacyBroken: fBroken,
+          isVisited: false,
+          isFavorite: true,
+          favoriteSpotId: fav.spotId,
           description: `${fPref || ''}のお気に入りに登録された参拝スポットです。`,
           sampleGoshuin: fav.sampleGoshuin || [],
           hasGoshuin: true,
@@ -297,14 +342,13 @@ function AppContent({ activeTab, setActiveTab }) {
 
     const list = Array.from(byId.values()).map(attachLiveDistance);
 
-    // GPS測位済みなら現在地から近い順、未測位なら更新日時が新しい順
     if (!userLocation.isFallback) {
       list.sort((a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity));
     } else {
       list.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     }
     return list;
-  }, [visitRecords, favoriteRecords, userLocation.lat, userLocation.lng, userLocation.isFallback]);
+  }, [visitRecords, favoriteRecords, favoriteMap, userLocation.lat, userLocation.lng, userLocation.isFallback]);
 
   // 選択中スポットには常に最新のDB座標・住所・距離を反映
   const liveSelectedSpot = React.useMemo(() => {
@@ -934,7 +978,11 @@ function AppContent({ activeTab, setActiveTab }) {
             closeActionRef={spotSheetCloseRef}
             userLocation={userLocation}
             visitRecord={visitMap[liveSelectedSpot.id] || null}
-            favoriteRecord={favoriteMap[liveSelectedSpot.id] || null}
+            favoriteRecord={
+              favoriteMap[liveSelectedSpot.favoriteSpotId || liveSelectedSpot.id] ||
+              favoriteMap[liveSelectedSpot.id] ||
+              null
+            }
             allVisits={visitRecords || []}
             books={goshuinBooks || []}
             onClose={() => {
