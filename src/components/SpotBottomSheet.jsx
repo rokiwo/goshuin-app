@@ -29,6 +29,7 @@ import {
 import GoshuinSampleGraphic from './GoshuinSampleGraphic.jsx';
 import GoshuinPhotoLightbox from './GoshuinPhotoLightbox.jsx';
 import {
+  db,
   saveVisitRecord,
   deleteVisitRecord,
   compressImageToBase64,
@@ -43,6 +44,7 @@ import {
   parseVisitedDateKey,
   ALL_PREFECTURES
 } from '../db/database.js';
+import { geocodeJapaneseAddress } from '../services/accurateGeocoder.js';
 import {
   generateSpotAiGuide,
   analyzeGoshuinPhotoWithAi,
@@ -143,6 +145,14 @@ export default function SpotBottomSheet({
   const [isUploading, setIsUploading] = useState(false);
   const [isRotating, setIsRotating] = useState(false);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
+  const [isEditingAddress, setIsEditingAddress] = useState(false);
+  const [addressEditText, setAddressEditText] = useState(spot?.address || '');
+  const [isFixingLocation, setIsFixingLocation] = useState(false);
+
+  useEffect(() => {
+    setAddressEditText(spot?.address || '');
+    setIsEditingAddress(false);
+  }, [spot?.id, spot?.address]);
 
   // 写真拡大ライトボックスが開いている場合、戻るボタンで閉じる（優先度20）
   useBackHandler({
@@ -502,6 +512,81 @@ export default function SpotBottomSheet({
       }
     } finally {
       setIsGeneratingGuide(false);
+    }
+  };
+
+  // 住所を保存し、国土地理院APIで正確なピン位置を再算出してDB（全参拝記録＋お気に入り）へ反映
+  const handleFixAddressAndLocation = async (customAddr = null) => {
+    const targetAddr = (customAddr !== null ? customAddr : addressEditText).trim();
+    if (!targetAddr) {
+      emitToast('住所を入力してください', 'warn');
+      return;
+    }
+    setIsFixingLocation(true);
+    try {
+      const geo = await geocodeJapaneseAddress(targetAddr, spot.name);
+      if (!geo) {
+        emitToast('入力された住所から位置を特定できませんでした。番地や市町村名をご確認ください', 'warn');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const relatedVisits = placeVisits.length > 0 ? placeVisits : [];
+      if (relatedVisits.length > 0) {
+        await db.transaction('rw', db.visits, async () => {
+          for (const rec of relatedVisits) {
+            await db.visits.put({
+              ...rec,
+              address: targetAddr,
+              lat: geo.lat,
+              lng: geo.lng,
+              updatedAt: nowIso
+            });
+          }
+        });
+      }
+
+      if (favoriteRecord) {
+        const nextPref = extractPrefectureFromSpot({ address: targetAddr, lat: geo.lat, lng: geo.lng });
+        await saveFavoriteSpot(
+          {
+            ...spot,
+            address: targetAddr,
+            lat: geo.lat,
+            lng: geo.lng,
+            prefecture:
+              nextPref && nextPref !== '未分類' ? nextPref : favoriteRecord.prefecture
+          },
+          {
+            address: targetAddr,
+            lat: geo.lat,
+            lng: geo.lng
+          }
+        );
+      } else if (relatedVisits.length > 0) {
+        import('../services/coupleSyncService.js')
+          .then((mod) => {
+            if (mod && typeof mod.syncCoupleIfConnectedThrottled === 'function') {
+              mod.syncCoupleIfConnectedThrottled(500).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+
+      setIsEditingAddress(false);
+      if (onSaved) {
+        onSaved({
+          ...activeRecord,
+          address: targetAddr,
+          lat: geo.lat,
+          lng: geo.lng
+        });
+      }
+      emitToast(`📍 住所に合わせてピン位置を正確に更新しました`);
+    } catch {
+      emitToast('位置の更新中にエラーが発生しました', 'warn');
+    } finally {
+      setIsFixingLocation(false);
     }
   };
 
@@ -1312,24 +1397,98 @@ export default function SpotBottomSheet({
             </div>
           </div>
 
-          {/* 由緒・所在地情報＆Googleマップアプリ連携 */}
-          <div className="rounded-2xl bg-washi border border-washi-border p-3.5 space-y-2 text-xs">
+          {/* 由緒・所在地情報＆住所からの位置再補正＆Googleマップアプリ連携 */}
+          <div className="rounded-2xl bg-washi border border-washi-border p-3.5 space-y-2.5 text-xs">
             <p className="text-sumi leading-relaxed">{spot.description}</p>
-            <div className="pt-2 border-t border-washi-border flex items-center justify-between gap-2 text-sumi-muted">
-              <span className="flex items-center gap-1.5">
-                <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
-                {spot.address}
-              </span>
-              <a
-                href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                  `${spot.name} ${spot.address || ''}`.trim()
-                )}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-shuiro text-washi font-bold shrink-0 hover:opacity-90"
-              >
-                Googleマップで開く <ExternalLink className="w-3 h-3" />
-              </a>
+            <div className="pt-2 border-t border-washi-border space-y-2">
+              <div className="flex items-center justify-between gap-2 text-sumi-muted">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                  <span className="break-all">{spot.address || '住所未設定'}</span>
+                </span>
+                <a
+                  href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                    `${spot.name} ${spot.address || ''}`.trim()
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-shuiro text-washi font-bold shrink-0 hover:opacity-90 whitespace-nowrap"
+                >
+                  Googleマップ <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+
+              {isEditingAddress ? (
+                <div className="space-y-1.5 bg-washi-dark/70 p-2.5 rounded-xl border border-kin/50">
+                  <label className="text-[10px] font-serif font-bold text-sumi block">
+                    正確な住所を入力（国土地理院データでピン位置を補正します）
+                  </label>
+                  <input
+                    type="text"
+                    value={addressEditText}
+                    onChange={(e) => setAddressEditText(e.target.value)}
+                    placeholder="例：兵庫県神戸市中央区下山手通1-2-1"
+                    className="w-full rounded-lg border border-kin/60 bg-washi px-2.5 py-1.5 text-xs text-sumi focus:outline-none focus:border-shuiro"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isFixingLocation}
+                      onClick={() => handleFixAddressAndLocation()}
+                      className="flex-1 py-1.5 rounded-lg bg-sumi text-kin font-serif font-bold text-[11px] flex items-center justify-center gap-1 active:scale-95 transition disabled:opacity-60"
+                    >
+                      {isFixingLocation ? (
+                        <>
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>補正中...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Check className="w-3 h-3" />
+                          <span>住所保存＆ピン位置を補正</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddressEditText(spot.address || '');
+                        setIsEditingAddress(false);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-washi border border-washi-border text-sumi-muted text-[11px] font-bold"
+                    >
+                      キャンセル
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={isFixingLocation}
+                    onClick={() => setIsEditingAddress(true)}
+                    className="px-2.5 py-1 rounded-lg bg-washi-dark border border-kin/50 text-sumi font-serif font-bold text-[10px] flex items-center gap-1 active:scale-95 transition"
+                  >
+                    <MapPin className="w-3 h-3 text-shuiro" />
+                    <span>住所を編集・ピン位置を補正</span>
+                  </button>
+                  {spot.address && (
+                    <button
+                      type="button"
+                      disabled={isFixingLocation}
+                      onClick={() => handleFixAddressAndLocation(spot.address)}
+                      className="px-2.5 py-1 rounded-lg bg-sumi/90 text-kin border border-kin/40 font-serif font-bold text-[10px] flex items-center gap-1 active:scale-95 transition disabled:opacity-60"
+                    >
+                      {isFixingLocation ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Check className="w-3 h-3" />
+                      )}
+                      <span>今の住所で再測位</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

@@ -25,7 +25,6 @@ import {
 } from 'lucide-react';
 import { emitToast } from '../utils/toast.js';
 import {
-  generateAiPilgrimageRoute,
   generateFavoritePrefectureRoute,
   getGeminiApiKey,
   getGeminiModel
@@ -39,7 +38,11 @@ import {
   removeFavoriteSpot,
   toFiniteCoord
 } from '../db/database.js';
-import { searchShrineCandidatesByName } from '../services/shrineSearchService.js';
+import {
+  searchShrineCandidatesByName,
+  calcDistanceMeters
+} from '../services/shrineSearchService.js';
+import { geocodeJapaneseAddress } from '../services/accurateGeocoder.js';
 import { useLiveQuery } from 'dexie-react-hooks';
 
 /**
@@ -59,8 +62,6 @@ export default function AiConciergeView({
   isCoupleConnected = false,
   onQuickSyncCouple
 }) {
-  // モード切替: 'favorites'（都道府県別お気に入り＆Gemini 4 Hydrogen最適巡拝ルート） | 'nearby'（現在地周辺モデルコース）
-  const [routeMode, setRouteMode] = useState('favorites');
   const [isQuickSyncing, setIsQuickSyncing] = useState(false);
   const [quickSyncLabel, setQuickSyncLabel] = useState('');
 
@@ -249,12 +250,34 @@ export default function AiConciergeView({
 
   const handleAddCandidateToFavorite = async (cand) => {
     const pref = cand.prefecture || extractPrefectureFromSpot(cand);
+    let finalLat = toFiniteCoord(cand.lat);
+    let finalLng = toFiniteCoord(cand.lng);
+
+    // 住所がある場合は国土地理院APIで番地レベルの正確な座標を検証・補完
+    if (cand.address) {
+      const geo = await geocodeJapaneseAddress(cand.address, cand.name);
+      if (geo) {
+        if (finalLat === undefined || finalLng === undefined) {
+          finalLat = geo.lat;
+          finalLng = geo.lng;
+        } else if (geo.precision === 'banchi') {
+          const dist = calcDistanceMeters(finalLat, finalLng, geo.lat, geo.lng);
+          if (dist > 600) {
+            finalLat = geo.lat;
+            finalLng = geo.lng;
+          }
+        }
+      }
+    }
+
     pendingPrefSelectionRef.current = pref;
     setSelectedPrefecture(pref);
     await saveFavoriteSpot({
       ...cand,
       id: cand.id,
-      prefecture: pref
+      prefecture: pref,
+      lat: finalLat,
+      lng: finalLng
     });
     emitToast(`「${cand.name}」を${pref}のお気に入りに追加しました`);
   };
@@ -263,11 +286,9 @@ export default function AiConciergeView({
   const [transportMode, setTransportMode] = useState('car');
   const [startTime, setStartTime] = useState('09:00');
   const [startPointNote, setStartPointNote] = useState('');
-  const [durationHours, setDurationHours] = useState(3);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [favErrorMsg, setFavErrorMsg] = useState('');
-  const [nearbyErrorMsg, setNearbyErrorMsg] = useState('');
   const [currentRoute, setCurrentRoute] = useState(null);
   const configuredModelId = getGeminiModel();
 
@@ -316,47 +337,6 @@ export default function AiConciergeView({
         onOpenAiSettings();
       } else {
         setFavErrorMsg(err.message || 'AIルート生成中にエラーが発生しました。');
-      }
-    } finally {
-      setIsGenerating(false);
-    }
-  };
-
-  // 現在地周辺のおすすめコース生成
-  const handleGenerateNearbyCourse = async () => {
-    setNearbyErrorMsg('');
-    if (!getGeminiApiKey()) {
-      onOpenAiSettings();
-      return;
-    }
-
-    if (!spots || spots.length === 0) {
-      setNearbyErrorMsg('周辺の社寺データがまだありません。「探す」タブで周辺の社寺を読み込んでからお試しください。');
-      return;
-    }
-
-    try {
-      setIsGenerating(true);
-      const routePlan = await generateAiPilgrimageRoute({
-        userLocation,
-        spots,
-        visitMap,
-        transportMode,
-        durationHours
-      });
-
-      setCurrentRoute(routePlan);
-
-      await db.aiRoutes.add({
-        createdAt: new Date().toISOString(),
-        areaName: userLocation?.isFallback ? '明石・神戸周辺' : '現在地周辺',
-        plan: routePlan
-      });
-    } catch (err) {
-      if (err.message === 'API_KEY_MISSING') {
-        onOpenAiSettings();
-      } else {
-        setNearbyErrorMsg(err.message || 'AIコース生成中にエラーが発生しました。');
       }
     } finally {
       setIsGenerating(false);
@@ -432,37 +412,7 @@ export default function AiConciergeView({
 
   return (
     <div className="w-full h-full overflow-y-auto washi-pattern px-4 py-4 space-y-4">
-      {/* 上部モード切り替えタブ：県別お気に入り最適ルート vs 現在地周辺コース */}
-      <div className="p-1 rounded-2xl bg-sumi text-washi border border-kin/50 shadow-md grid grid-cols-2 gap-1">
-        <button
-          type="button"
-          onClick={() => setRouteMode('favorites')}
-          className={`py-2 px-2 rounded-xl font-serif font-bold text-xs flex items-center justify-center gap-1.5 transition ${
-            routeMode === 'favorites'
-              ? 'bg-shuiro text-washi shadow border border-kin/50'
-              : 'text-washi/70 hover:text-washi'
-          }`}
-        >
-          <Star className="w-3.5 h-3.5 text-amber-300 fill-amber-300" />
-          <span>県別お気に入り巡拝 ({favorites.length})</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setRouteMode('nearby')}
-          className={`py-2 px-2 rounded-xl font-serif font-bold text-xs flex items-center justify-center gap-1.5 transition ${
-            routeMode === 'nearby'
-              ? 'bg-shuiro text-washi shadow border border-kin/50'
-              : 'text-washi/70 hover:text-washi'
-          }`}
-        >
-          <Compass className="w-3.5 h-3.5 text-kin" />
-          <span>現在地周辺おまかせ</span>
-        </button>
-      </div>
-
-      {routeMode === 'favorites' ? (
-        <>
+      <>
           {/* ★1. 神社を検索してお気に入りに追加＆都道府県別に整理カード */}
           <div className="rounded-2xl bg-washi border-2 border-kin/60 p-3.5 shadow-md space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -882,7 +832,7 @@ export default function AiConciergeView({
                   まだお気に入り神社が登録されていません
                 </p>
                 <p className="text-[11px] text-sumi-muted leading-relaxed">
-                  上の検索欄、または「探す（Googleマップ）」タブの検索バー＆ピン詳細にある「★お気に入り」ボタンを押すと、県ごとに自動で整理されます。
+                  上の検索欄に神社・お寺名やGoogleマップの住所をコピペして「＋お気に入り追加」を押すと、県ごとに整理されマイマップにも正確な位置で表示されます。
                 </p>
               </div>
             )}
@@ -1003,114 +953,7 @@ export default function AiConciergeView({
               </div>
             )}
           </div>
-        </>
-      ) : (
-        /* 現在地周辺のおまかせモデルコースカード */
-        <div className="rounded-2xl bg-sumi text-washi p-4 border-2 border-kin/60 shadow-xl space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-kin/20 border border-kin flex items-center justify-center text-kin">
-                <Sparkles className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="font-serif font-bold text-base text-washi">
-                  現在地周辺AIコース作成
-                </h2>
-                <p className="text-[11px] text-kin">
-                  現在地周辺の{spots.length}社寺からおすすめコースを自動設計
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={onOpenAiSettings}
-              className="px-2.5 py-1.5 rounded-xl bg-sumi-light border border-kin/40 text-[11px] text-washi flex items-center gap-1 hover:border-kin"
-            >
-              <KeyRound className="w-3 h-3 text-kin" />
-              AI設定
-            </button>
-          </div>
-
-          <div className="space-y-1.5 pt-1">
-            <p className="text-[11px] text-washi/80 font-medium">1. 移動スタイルを選択</p>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { id: 'walk', label: '徒歩お散歩', icon: Footprints },
-                { id: 'walk_train', label: '電車・バス併用', icon: Train },
-                { id: 'car', label: '車・ドライブ', icon: Car }
-              ].map((item) => {
-                const Icon = item.icon;
-                const active = transportMode === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setTransportMode(item.id)}
-                    className={`py-2 px-2 rounded-xl border text-xs font-serif font-bold flex flex-col items-center gap-1 transition ${
-                      active
-                        ? 'bg-shuiro text-washi border-kin shadow-md'
-                        : 'bg-sumi-light text-washi/70 border-washi/15'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <p className="text-[11px] text-washi/80 font-medium">2. 所要時間の目安</p>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { hours: 2, label: 'サクッと2時間' },
-                { hours: 3, label: 'ゆったり3時間' },
-                { hours: 5, label: '半日たっぷり5時間' }
-              ].map((t) => (
-                <button
-                  key={t.hours}
-                  type="button"
-                  onClick={() => setDurationHours(t.hours)}
-                  className={`py-1.5 px-2 rounded-xl border text-xs font-serif font-bold transition ${
-                    durationHours === t.hours
-                      ? 'bg-kin text-sumi border-washi shadow-sm'
-                      : 'bg-sumi-light text-washi/70 border-washi/15'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={isGenerating}
-            onClick={handleGenerateNearbyCourse}
-            className="w-full py-3 rounded-xl bg-gradient-to-r from-shuiro to-shuiro-dark text-washi font-serif font-bold text-sm border border-kin/50 shadow-lg flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-60"
-          >
-            {isGenerating ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-kin" />
-                <span>Gemini AIが参拝ルートを設計中...</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-4 h-4 text-kin" />
-                <span>おすすめ御朱印めぐりコースをAI作成</span>
-              </>
-            )}
-          </button>
-
-          {nearbyErrorMsg && (
-            <div className="p-2.5 rounded-xl bg-shuiro/20 border border-shuiro text-washi text-xs">
-              {nearbyErrorMsg}
-            </div>
-          )}
-        </div>
-      )}
+      </>
 
       {/* ★生成された最適巡拝ルートの表示 */}
       {activePlan ? (
@@ -1251,9 +1094,7 @@ export default function AiConciergeView({
       ) : (
         <div className="jabara-card rounded-2xl p-5 text-center space-y-2">
           <p className="font-serif font-bold text-sm text-sumi">
-            {routeMode === 'favorites'
-              ? '都道府県を選んでボタンを押すと、Gemini AI がお気に入り神社を最も効率よく回れる順番を計算します'
-              : '移動スタイルと所要時間を選んでボタンを押すと、現在地周辺のおすすめ御朱印めぐりコースを作成します'}
+            都道府県を選んでボタンを押すと、Gemini AI がお気に入り神社を最も効率よく回れる順番を計算します
           </p>
           <p className="text-xs text-sumi-muted">
             作成したルートはスマホ内に自動保存され、ワンタップでGoogleマップの経路ナビとしても開けます。

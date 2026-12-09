@@ -33,8 +33,10 @@ import {
 } from '../services/geminiService.js';
 import {
   searchShrineCandidatesByName,
-  inferSpotTypeFromName
+  inferSpotTypeFromName,
+  calcDistanceMeters
 } from '../services/shrineSearchService.js';
+import { geocodeJapaneseAddress } from '../services/accurateGeocoder.js';
 
 /**
  * すでに持っている過去の御朱印を「写真・日付・場所（寺社名・所在地）」で
@@ -370,40 +372,13 @@ export default function PastGoshuinModal({
         }
       }
 
-      // 3. まだtargetSpotが決まっていない場合は、無料ジオコーディング（Nominatim）で座標と住所を取得
+      // 3. まだtargetSpotが決まっていない場合は、国土地理院（GSI）優先の高精度ジオコーダーで正確な座標を取得
       if (!targetSpot) {
-        let lat = undefined;
-        let lng = undefined;
-        let resolvedAddr = addressText.trim() || '日本';
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
-        try {
-          const queryStr = `${cleanName} ${addressText.trim()}`.trim();
-          const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=jp&q=${encodeURIComponent(
-            queryStr
-          )}&limit=1&accept-language=ja`;
-          const nomRes = await fetch(nomUrl, { signal: controller.signal });
-          if (nomRes.ok) {
-            const nomData = await nomRes.json();
-            if (Array.isArray(nomData) && nomData.length > 0) {
-              lat = toFiniteCoord(nomData[0].lat);
-              lng = toFiniteCoord(nomData[0].lon);
-              if (!addressText.trim() && nomData[0].display_name) {
-                resolvedAddr = nomData[0].display_name
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter((s) => s && s !== '日本' && !/^\d{3}-?\d{4}$/.test(s) && s !== cleanName)
-                  .reverse()
-                  .join('');
-              }
-            }
-          }
-        } catch {
-          // 座標取得失敗時は誤った場所（明石等）にピンが刺さらないよう座標未設定のまま保存
-        } finally {
-          clearTimeout(timeoutId);
-        }
+        const cleanAddr = addressText.trim();
+        const geo = await geocodeJapaneseAddress(cleanAddr, cleanName);
+        const lat = geo ? toFiniteCoord(geo.lat) : undefined;
+        const lng = geo ? toFiniteCoord(geo.lng) : undefined;
+        const resolvedAddr = cleanAddr || geo?.matchedTitle || '日本';
 
         targetSpot = {
           id: `custom-${Date.now()}`,
@@ -428,6 +403,40 @@ export default function PastGoshuinModal({
             }
           ]
         };
+      } else {
+        // 既存候補・選択候補を使った場合も、住所が入力されていればGSI番地座標と大きくズレていないか検証して補正
+        const finalAddr = (addressText.trim() || targetSpot.address || '').trim();
+        const addrEditedByUser =
+          Boolean(addressText.trim()) &&
+          selectedCandidate &&
+          addressText.trim() !== (selectedCandidate.address || '').trim();
+        const missingCoord =
+          toFiniteCoord(targetSpot.lat) === undefined ||
+          toFiniteCoord(targetSpot.lng) === undefined;
+
+        if (finalAddr && (addrEditedByUser || missingCoord)) {
+          const geo = await geocodeJapaneseAddress(finalAddr, cleanName);
+          if (geo) {
+            targetSpot = {
+              ...targetSpot,
+              address: finalAddr,
+              lat: geo.lat,
+              lng: geo.lng
+            };
+          }
+        } else if (finalAddr) {
+          const geo = await geocodeJapaneseAddress(finalAddr, cleanName);
+          if (geo && geo.precision === 'banchi') {
+            const dist = calcDistanceMeters(targetSpot.lat, targetSpot.lng, geo.lat, geo.lng);
+            if (dist > 600) {
+              targetSpot = {
+                ...targetSpot,
+                lat: geo.lat,
+                lng: geo.lng
+              };
+            }
+          }
+        }
       }
 
       // 同一社寺で既に登録があるかどうかをチェックし、複数登録の場合は新IDを発行

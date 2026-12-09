@@ -1,10 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
-  Compass,
   BookOpen,
   MapPin,
-  Sparkles,
   KeyRound,
   PlusCircle,
   Heart,
@@ -17,9 +15,12 @@ import {
 } from 'lucide-react';
 import { emitToast } from './utils/toast.js';
 import { db, getPlaceId, extractPrefectureFromSpot, toFiniteCoord } from './db/database.js';
-import { DEFAULT_CENTER, SEED_SPOTS } from './data/seedSpots.js';
-import { fetchNearbyWorshipSpots, calculateDistanceKm } from './services/overpassApi.js';
+import { DEFAULT_CENTER } from './data/seedSpots.js';
 import { calcDistanceMeters, formatDistanceLabel } from './services/shrineSearchService.js';
+import {
+  repairMisplacedSpotCoordinates,
+  isLegacyAkashiFallbackCoord
+} from './services/accurateGeocoder.js';
 import { getGeminiApiKey } from './services/geminiService.js';
 import {
   getSavedCouplePasscode,
@@ -59,55 +60,32 @@ function AppContent({ activeTab, setActiveTab }) {
     Boolean(getSavedCouplePasscode())
   );
 
-  // 現在地座標（初期値は兵庫県明石市周辺フォールバック）
+  // 現在地座標（GPS測位までの初期中心は兵庫県明石市周辺）
   const [userLocation, setUserLocation] = useState({
     lat: DEFAULT_CENTER.lat,
     lng: DEFAULT_CENTER.lng,
     isFallback: true
   });
 
-  // 現在の検索中心座標
-  const [searchCenter, setSearchCenter] = useState({
-    lat: DEFAULT_CENTER.lat,
-    lng: DEFAULT_CENTER.lng
-  });
+  // 地図移動ターゲット（特定スポット選択や現在地移動時に使用）
+  const [flyTarget, setFlyTarget] = useState(null);
 
-  // 地図移動ターゲット
-  const [flyTarget, setFlyTarget] = useState({
-    lat: DEFAULT_CENTER.lat,
-    lng: DEFAULT_CENTER.lng,
-    zoom: 12
-  });
+  // マイマップのフィルタ（初期値は「参拝済＋お気に入りのすべて」）
+  const [filterType, setFilterType] = useState('all');
+  const [selectedMapPrefecture, setSelectedMapPrefecture] = useState('ALL');
+  const [mapFitTrigger, setMapFitTrigger] = useState(0);
+  const [isRepairingCoords, setIsRepairingCoords] = useState(false);
 
-  // スポット一覧
-  const [spots, setSpots] = useState(() =>
-    SEED_SPOTS.map((s) => ({
-      ...s,
-      distanceKm: calculateDistanceKm(DEFAULT_CENTER.lat, DEFAULT_CENTER.lng, s.lat, s.lng)
-    })).sort((a, b) => a.distanceKm - b.distanceKm)
-  );
-
-  // 初期表示は「御朱印あり有力（＋参拝済・お気に入り）」のみをスッキリマッピング（検索・登録時は全国全社寺がヒット）
-  const [filterType, setFilterType] = useState('goshuin');
-  const [selectedFavPrefecture, setSelectedFavPrefecture] = useState('ALL');
-  const [favFitTrigger, setFavFitTrigger] = useState(0);
   const [selectedSpot, setSelectedSpot] = useState(null);
   const [selectedEntryIdForSheet, setSelectedEntryIdForSheet] = useState('');
   const [pastModalDefaultBookId, setPastModalDefaultBookId] = useState('');
   const spotSheetCloseRef = useRef(null);
-  const nearbyRequestIdRef = useRef(0);
-  const [isLoadingOverpass, setIsLoadingOverpass] = useState(false);
-  const [statusMessage, setStatusMessage] = useState(
-    `主要御朱印社寺 ${SEED_SPOTS.length}件＋周辺検索中`
-  );
 
   // ★戻るボタン連動ハンドラー登録（寺社詳細・各モーダル）
-  // 寺社を選択した状態で閉じるを押さずに戻るを押した場合、寺社詳細が閉じてマップ画面に戻る（アプリは落ちない）
   useBackHandler({
     id: 'spot-detail-sheet',
     isOpen: Boolean(selectedSpot),
     onBack: () => {
-      // 戻るボタンで閉じるときも SpotBottomSheet 内の未保存メモ自動保存を確実に経由する
       if (typeof spotSheetCloseRef.current === 'function') {
         spotSheetCloseRef.current();
       } else {
@@ -162,7 +140,7 @@ function AppContent({ activeTab, setActiveTab }) {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       toastTimerRef.current = setTimeout(() => {
         setToastState(null);
-      }, 2400);
+      }, 2600);
     };
     window.addEventListener('goshuin-toast', handleToast);
     return () => {
@@ -173,12 +151,6 @@ function AppContent({ activeTab, setActiveTab }) {
 
   // アプリ終了確認アナウンスの開閉ステート
   const { isExitConfirmOpen, setIsExitConfirmOpen } = useBackHandlerContext();
-
-  // 検索半径（km）：5 / 10 / 15 / 20 から選択（前回の選択を記憶）
-  const [searchRadiusKm, setSearchRadiusKm] = useState(() => {
-    const saved = Number(localStorage.getItem('goshuin_search_radius_km'));
-    return [5, 10, 15, 20].includes(saved) ? saved : 10;
-  });
 
   // Dexie.js (IndexedDB) から参拝記録・実物御朱印帳・お気に入りをリアルタイム購読
   const visitRecords = useLiveQuery(() => db.visits.toArray(), [], []);
@@ -194,14 +166,7 @@ function AppContent({ activeTab, setActiveTab }) {
     return map;
   }, [favoriteRecords]);
 
-  // レコードID（spotId）をキーにした参照マップ（同じ社寺の2枚目以降も個別に参照）
-  const entryMap = React.useMemo(() => {
-    const map = {};
-    for (const rec of visitRecords || []) map[rec.spotId] = rec;
-    return map;
-  }, [visitRecords]);
-
-  // 社寺ID（placeId）をキーにした参照マップ（visited:true を最優先し、未参拝レコードでの上書きを防止）
+  // 社寺ID（placeId）をキーにした参照マップ（visited:true を最優先）
   const visitMap = React.useMemo(() => {
     const map = {};
     for (const rec of visitRecords || []) {
@@ -218,12 +183,22 @@ function AppContent({ activeTab, setActiveTab }) {
     return map;
   }, [visitRecords]);
 
-  // 過去の御朱印・お気に入り登録済み社寺・夫婦共有で追加されたカスタム寺社もマップのピン一覧に統合し、常に最新の現在地（userLocation）からの正確な距離を再計算する
-  const mergedSpots = React.useMemo(() => {
+  // ★マイスポット一覧：「行ったことのある神社・お寺（参拝済）」と「お気に入り」のみから構築
+  // 周辺検索（Overpass/Wikipedia）や初期シードピンは一切混ぜない
+  const mySpots = React.useMemo(() => {
     const attachLiveDistance = (spotObj) => {
       const lat = toFiniteCoord(spotObj.lat);
       const lng = toFiniteCoord(spotObj.lng);
-      if (lat === undefined || lng === undefined) return spotObj;
+      if (lat === undefined || lng === undefined) {
+        return {
+          ...spotObj,
+          lat: undefined,
+          lng: undefined,
+          distanceMeters: undefined,
+          distanceKm: undefined,
+          distanceLabel: ''
+        };
+      }
       const meters = calcDistanceMeters(userLocation.lat, userLocation.lng, lat, lng);
       return {
         ...spotObj,
@@ -235,83 +210,158 @@ function AppContent({ activeTab, setActiveTab }) {
       };
     };
 
-    const updatedBaseSpots = spots.map(attachLiveDistance);
-    const existingIds = new Set(updatedBaseSpots.map((s) => s.id));
-    const customVisitedSpots = [];
+    const byId = new Map();
+
+    // 1. 行ったことのある神社・お寺（参拝済）を placeId 単位で集約
     for (const rec of visitRecords || []) {
+      if (!rec || !rec.visited) continue;
       const pid = getPlaceId(rec);
       const rLat = toFiniteCoord(rec.lat);
       const rLng = toFiniteCoord(rec.lng);
-      if (rec.visited && !existingIds.has(pid) && rLat !== undefined && rLng !== undefined) {
-        existingIds.add(pid);
-        customVisitedSpots.push(
-          attachLiveDistance({
-            id: pid,
-            name: rec.name,
-            type: rec.type || 'shrine',
-            denomination: rec.denomination || '参拝記録',
-            address: rec.address || '',
-            lat: rLat,
-            lng: rLng,
-            description: 'マイ御朱印帳に登録された参拝スポットです。',
-            sampleGoshuin: rec.sampleGoshuin || [],
-            hasGoshuin: true,
-            goshuinConfidence: 'verified'
-          })
-        );
+      const rAddr = String(rec.address || '').trim();
+      const rBroken = isLegacyAkashiFallbackCoord(rLat, rLng, rAddr);
+
+      const existing = byId.get(pid);
+      if (!existing) {
+        byId.set(pid, {
+          id: pid,
+          name: rec.name || '名称未設定',
+          type: rec.type || 'shrine',
+          denomination: rec.denomination || (rec.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
+          address: rAddr,
+          prefecture: extractPrefectureFromSpot(rec),
+          lat: rBroken ? undefined : rLat,
+          lng: rBroken ? undefined : rLng,
+          description: 'マイ御朱印帳に登録された参拝スポットです。',
+          sampleGoshuin: rec.sampleGoshuin || [],
+          hasGoshuin: true,
+          updatedAt: rec.updatedAt || rec.visitedAt || ''
+        });
+      } else {
+        // より詳細な住所や正常な座標を持つレコードがあれば優先して補完
+        if ((!existing.address || rAddr.length > existing.address.length) && rAddr) {
+          existing.address = rAddr;
+          existing.prefecture = extractPrefectureFromSpot({ ...rec, address: rAddr });
+        }
+        if (
+          (existing.lat === undefined || existing.lng === undefined) &&
+          rLat !== undefined &&
+          rLng !== undefined &&
+          !rBroken
+        ) {
+          existing.lat = rLat;
+          existing.lng = rLng;
+        }
       }
     }
 
-    const customFavoriteSpots = [];
+    // 2. お気に入り登録済みの社寺を統合
     for (const fav of favoriteRecords || []) {
+      if (!fav || !fav.spotId) continue;
       const fLat = toFiniteCoord(fav.lat);
       const fLng = toFiniteCoord(fav.lng);
-      if (fav.spotId && !existingIds.has(fav.spotId) && fLat !== undefined && fLng !== undefined) {
-        existingIds.add(fav.spotId);
-        customFavoriteSpots.push(
-          attachLiveDistance({
-            id: fav.spotId,
-            name: fav.name,
-            type: fav.type || 'shrine',
-            denomination: fav.denomination || (fav.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
-            address: fav.address || fav.prefecture || '',
-            prefecture: fav.prefecture || '',
-            lat: fLat,
-            lng: fLng,
-            description: `${fav.prefecture || ''}のお気に入りに登録された参拝スポットです。`,
-            sampleGoshuin: fav.sampleGoshuin || [],
-            hasGoshuin: true
-          })
-        );
+      const fAddr = String(fav.address || '').trim();
+      const fBroken = isLegacyAkashiFallbackCoord(fLat, fLng, fAddr);
+      const fPref = fav.prefecture || extractPrefectureFromSpot(fav);
+
+      const existing = byId.get(fav.spotId);
+      if (existing) {
+        if (fav.prefecture) existing.prefecture = fav.prefecture;
+        if (!existing.address && fAddr) existing.address = fAddr;
+        if (
+          (existing.lat === undefined || existing.lng === undefined) &&
+          fLat !== undefined &&
+          fLng !== undefined &&
+          !fBroken
+        ) {
+          existing.lat = fLat;
+          existing.lng = fLng;
+        }
+      } else {
+        byId.set(fav.spotId, {
+          id: fav.spotId,
+          name: fav.name || '名称未設定',
+          type: fav.type || 'shrine',
+          denomination: fav.denomination || (fav.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
+          address: fAddr || fPref || '',
+          prefecture: fPref,
+          lat: fBroken ? undefined : fLat,
+          lng: fBroken ? undefined : fLng,
+          description: `${fPref || ''}のお気に入りに登録された参拝スポットです。`,
+          sampleGoshuin: fav.sampleGoshuin || [],
+          hasGoshuin: true,
+          updatedAt: fav.updatedAt || fav.createdAt || ''
+        });
       }
     }
 
-    return [...updatedBaseSpots, ...customVisitedSpots, ...customFavoriteSpots];
-  }, [spots, visitRecords, favoriteRecords, userLocation.lat, userLocation.lng]);
+    const list = Array.from(byId.values()).map(attachLiveDistance);
 
-  // 選択中スポットにも常に最新の現在地からの距離を反映
+    // GPS測位済みなら現在地から近い順、未測位なら更新日時が新しい順
+    if (!userLocation.isFallback) {
+      list.sort((a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity));
+    } else {
+      list.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    }
+    return list;
+  }, [visitRecords, favoriteRecords, userLocation.lat, userLocation.lng, userLocation.isFallback]);
+
+  // 選択中スポットには常に最新のDB座標・住所・距離を反映
   const liveSelectedSpot = React.useMemo(() => {
     if (!selectedSpot) return null;
-    const sLat = toFiniteCoord(selectedSpot.lat);
-    const sLng = toFiniteCoord(selectedSpot.lng);
-    if (sLat === undefined || sLng === undefined) return selectedSpot;
+    const latest = mySpots.find((s) => s.id === selectedSpot.id);
+    const merged = latest ? { ...selectedSpot, ...latest } : selectedSpot;
+    const sLat = toFiniteCoord(merged.lat);
+    const sLng = toFiniteCoord(merged.lng);
+    if (sLat === undefined || sLng === undefined) return merged;
     const meters = calcDistanceMeters(userLocation.lat, userLocation.lng, sLat, sLng);
     return {
-      ...selectedSpot,
+      ...merged,
       lat: sLat,
       lng: sLng,
       distanceMeters: meters,
       distanceKm: Math.round((meters / 1000) * 10) / 10,
       distanceLabel: formatDistanceLabel(meters)
     };
-  }, [selectedSpot, userLocation.lat, userLocation.lng]);
+  }, [selectedSpot, mySpots, userLocation.lat, userLocation.lng]);
 
   const visitedCount = React.useMemo(
     () => (visitRecords || []).filter((r) => r.visited).length,
     [visitRecords]
   );
 
-  // 起動時および画面復帰時に最新ServiceWorkerの即時適用＆夫婦クラウド同期を自動実行
+  const visitedPlaceCount = React.useMemo(() => {
+    const set = new Set();
+    for (const r of visitRecords || []) {
+      if (r && r.visited) set.add(getPlaceId(r));
+    }
+    return set.size;
+  }, [visitRecords]);
+
+  // 既存データの住所⇔座標のズレを国土地理院APIで自動修復する共通関数
+  const runCoordinateRepair = useCallback(async ({ forceAll = false, notifyIfNone = false } = {}) => {
+    setIsRepairingCoords(true);
+    try {
+      const res = await repairMisplacedSpotCoordinates({ forceAll });
+      if (res.totalFixed > 0) {
+        const countLabel = res.fixedNames.length || res.totalFixed;
+        emitToast(`📍 ${countLabel}社寺の地図位置を住所に合わせて正確に補正しました`);
+        setMapFitTrigger((n) => n + 1);
+      } else if (notifyIfNone) {
+        emitToast('すべての社寺のピン位置は住所と一致しています');
+      }
+      return res;
+    } catch {
+      if (notifyIfNone) {
+        emitToast('位置補正の通信に失敗しました。電波状況をご確認ください', 'warn');
+      }
+      return { fixedVisits: 0, fixedFavorites: 0, totalFixed: 0, fixedNames: [] };
+    } finally {
+      setIsRepairingCoords(false);
+    }
+  }, []);
+
+  // 起動時および画面復帰時に最新ServiceWorkerの即時適用＆夫婦クラウド同期＆住所座標自動補正を実行
   useEffect(() => {
     let onControllerChange = null;
     try {
@@ -327,7 +377,6 @@ function AppContent({ activeTab, setActiveTab }) {
         });
         let refreshing = false;
         onControllerChange = () => {
-          // 既に旧SWが制御中だったときの更新時のみリロード（初回アクセス二重ロードを防止）
           if (hadController && !refreshing) {
             refreshing = true;
             window.location.reload();
@@ -339,12 +388,18 @@ function AppContent({ activeTab, setActiveTab }) {
       // ignore
     }
 
+    // 起動時：夫婦共有が有効なら先に同期してから座標修復、未接続なら即座標修復
     if (getSavedCouplePasscode()) {
       syncCoupleGoshuinData()
         .then((res) => {
           if (res.hasApiKeyNow) setHasApiKey(true);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          runCoordinateRepair({ forceAll: false });
+        });
+    } else {
+      runCoordinateRepair({ forceAll: false });
     }
 
     const handleForegroundSync = () => {
@@ -352,6 +407,9 @@ function AppContent({ activeTab, setActiveTab }) {
         syncCoupleIfConnectedThrottled(6000)
           .then((res) => {
             if (res?.hasApiKeyNow) setHasApiKey(true);
+            if (res?.ok) {
+              runCoordinateRepair({ forceAll: false });
+            }
           })
           .catch(() => {});
       }
@@ -376,9 +434,9 @@ function AppContent({ activeTab, setActiveTab }) {
       }
       clearInterval(periodicTimer);
     };
-  }, []);
+  }, [runCoordinateRepair]);
 
-  // お気に入りを使う画面（AIコース／地図のお気に入り絞込／御朱印帳）を開いた瞬間にも最新共有データを自動取得
+  // タブ移動時にも最新共有データを自動取得
   useEffect(() => {
     if (!isCoupleConnected) return;
     if (activeTab === 'concierge' || activeTab === 'album' || filterType === 'favorite') {
@@ -396,62 +454,20 @@ function AppContent({ activeTab, setActiveTab }) {
     if (res?.hasApiKeyNow) setHasApiKey(true);
     if (res?.ok) {
       emitToast(`共有データを最新にしました（${res.syncedAt}）`);
+      runCoordinateRepair({ forceAll: false });
     } else {
       emitToast('共有同期をスキップしました', 'warn');
     }
     return res;
-  }, []);
+  }, [runCoordinateRepair]);
 
   const userLocationRef = useRef(userLocation);
   userLocationRef.current = userLocation;
   const hadRealGpsFixRef = useRef(false);
 
-  // 指定座標から「指定半径」の神社・寺院をWikipedia Geosearch＋Overpass APIで並列検索（リクエストIDで追い越し競合を防止）
-  const loadNearbySpots = useCallback(async (lat, lng, radiusKmArg) => {
-    const reqId = ++nearbyRequestIdRef.current;
-    const radiusKm =
-      radiusKmArg || Number(localStorage.getItem('goshuin_search_radius_km')) || 10;
-    setIsLoadingOverpass(true);
-    setSearchCenter({ lat, lng });
-    try {
-      const curUser = userLocationRef.current;
-      const result = await fetchNearbyWorshipSpots(
-        lat,
-        lng,
-        radiusKm * 1000,
-        curUser?.lat,
-        curUser?.lng
-      );
-      if (reqId !== nearbyRequestIdRef.current) return;
-      setSpots(result.spots);
-      const goshuinCount = result.spots.filter((s) => s.hasGoshuin).length;
-      setStatusMessage(
-        `半径${radiusKm}km以内の御朱印有力 ${goshuinCount}件を表示中`
-      );
-    } catch {
-      if (reqId !== nearbyRequestIdRef.current) return;
-      setStatusMessage(`周辺取得エラー（登録・主要社寺を表示中）`);
-    } finally {
-      if (reqId === nearbyRequestIdRef.current) {
-        setIsLoadingOverpass(false);
-      }
-    }
-  }, []);
-
-  // 検索半径の変更 → 現在の検索中心で即再検索
-  const handleChangeRadius = (km) => {
-    setSearchRadiusKm(km);
-    localStorage.setItem('goshuin_search_radius_km', String(km));
-    loadNearbySpots(searchCenter.lat, searchCenter.lng, km);
-  };
-
-  // 初回高速測位（Wi-Fi/基地局）＋高精度GPS継続追跡（watchPosition）で現在地ズレ・タイムアウトを防止
+  // 現在地GPS測位（現在地ブルーピン＆正確な距離表示用・周辺社寺検索は行わない）
   useEffect(() => {
-    if (!navigator.geolocation) {
-      loadNearbySpots(DEFAULT_CENTER.lat, DEFAULT_CENTER.lng);
-      return;
-    }
-
+    if (!navigator.geolocation) return;
     let unmounted = false;
 
     const applyGpsFix = (pos) => {
@@ -469,61 +485,31 @@ function AppContent({ activeTab, setActiveTab }) {
         : calcDistanceMeters(prev.lat, prev.lng, lat, lng);
       const improvedAccuracy = (prev?.accuracy || 9999) - accuracy > 40;
 
-      if (!hadRealGpsFixRef.current) {
+      if (!hadRealGpsFixRef.current || movedMeters >= 25 || improvedAccuracy) {
         hadRealGpsFixRef.current = true;
         const nextLoc = { lat, lng, accuracy, isFallback: false };
         userLocationRef.current = nextLoc;
         setUserLocation(nextLoc);
-        setFlyTarget({ lat, lng, zoom: 13 });
-        loadNearbySpots(lat, lng);
-      } else if (movedMeters >= 25 || improvedAccuracy) {
-        const nextLoc = { lat, lng, accuracy, isFallback: false };
-        userLocationRef.current = nextLoc;
-        setUserLocation(nextLoc);
       }
     };
 
-    // 1. 屋内でも1秒以内に返る高速ネットワーク測位を先行実行
-    navigator.geolocation.getCurrentPosition(
-      applyGpsFix,
-      () => {
-        // 高精度watchPosition側とfallbackTimerで待機
-      },
-      {
-        enableHighAccuracy: false,
-        timeout: 4500,
-        maximumAge: 120000
-      }
-    );
+    navigator.geolocation.getCurrentPosition(applyGpsFix, () => {}, {
+      enableHighAccuracy: false,
+      timeout: 4500,
+      maximumAge: 120000
+    });
 
-    // 2. 高精度GPSで移動中もリアルタイム追跡（6.5秒待っても両方失敗した時のみ初期中心を読み込む）
-    const fallbackTimer = setTimeout(() => {
-      if (!unmounted && !hadRealGpsFixRef.current) {
-        loadNearbySpots(DEFAULT_CENTER.lat, DEFAULT_CENTER.lng);
-      }
-    }, 6500);
-
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        clearTimeout(fallbackTimer);
-        applyGpsFix(pos);
-      },
-      () => {
-        // ネットワーク測位が進行中の場合があるため、即フォールバックせず fallbackTimer に委ねる
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 10000
-      }
-    );
+    const watchId = navigator.geolocation.watchPosition(applyGpsFix, () => {}, {
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 10000
+    });
 
     return () => {
       unmounted = true;
-      clearTimeout(fallbackTimer);
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [loadNearbySpots]);
+  }, []);
 
   // スポット選択時に地図をスムーズに移動してボトムシートを表示
   const handleSelectSpot = (spot, initialEntryId = '') => {
@@ -536,29 +522,30 @@ function AppContent({ activeTab, setActiveTab }) {
       setFlyTarget({
         lat,
         lng,
-        zoom: 15
+        zoom: 15,
+        ts: Date.now()
       });
     }
   };
 
-  // 御朱印帳から社寺詳細を開く（2枚目以降も placeId に正規化しつつ初期タブを選択して開く）
+  // 御朱印帳から社寺詳細を開く
   const handleOpenSpotDetailFromAlbum = (spot, initialEntryId = '') => {
     setSelectedSpot(spot);
     setSelectedEntryIdForSheet(initialEntryId || '');
   };
 
-  // AIコース等から「指定県のお気に入りのみマップ表示」へジャンプ
+  // 行きたいタブから「指定県のお気に入りのみマップ表示」へジャンプ
   const handleShowPrefectureFavoritesOnMap = (prefecture) => {
     setSelectedSpot(null);
     setSelectedEntryIdForSheet('');
     setFlyTarget(null);
-    setSelectedFavPrefecture(prefecture || 'ALL');
+    setSelectedMapPrefecture(prefecture || 'ALL');
     setFilterType('favorite');
-    setFavFitTrigger((n) => n + 1);
+    setMapFitTrigger((n) => n + 1);
     setActiveTab('map');
   };
 
-  // 現在地へ戻るボタン（タップ時に最新GPSを再測位して正確な現在地へ移動）
+  // 現在地へ戻るボタン
   const handleRecenterUser = () => {
     if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
@@ -574,8 +561,7 @@ function AppContent({ activeTab, setActiveTab }) {
           };
           userLocationRef.current = nextLoc;
           setUserLocation(nextLoc);
-          setFlyTarget({ lat, lng, zoom: 14 });
-          loadNearbySpots(lat, lng);
+          setFlyTarget({ lat, lng, zoom: 14, ts: Date.now() });
         },
         () => {
           const cur = userLocationRef.current;
@@ -583,9 +569,9 @@ function AppContent({ activeTab, setActiveTab }) {
           setFlyTarget({
             lat: cur.lat,
             lng: cur.lng,
-            zoom: 13
+            zoom: 13,
+            ts: Date.now()
           });
-          loadNearbySpots(cur.lat, cur.lng);
         },
         { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
       );
@@ -595,15 +581,15 @@ function AppContent({ activeTab, setActiveTab }) {
     setFlyTarget({
       lat: cur.lat,
       lng: cur.lng,
-      zoom: 13
+      zoom: 13,
+      ts: Date.now()
     });
-    loadNearbySpots(cur.lat, cur.lng);
   };
 
   return (
     <div className="min-h-screen w-full bg-sumi flex justify-center">
       <div className="w-full max-w-[430px] h-[100dvh] bg-washi flex flex-col shadow-2xl relative overflow-hidden border-x border-kin/20">
-        {/* スリム1行和モダンヘッダー（地図の表示領域を最大化し、設定系は⚙メニューへ集約） */}
+        {/* スリム1行和モダンヘッダー */}
         <header className="bg-sumi text-washi px-3 pb-1.5 safe-top-header border-b border-kin/40 shrink-0 z-30">
           <div className="flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -614,9 +600,11 @@ function AppContent({ activeTab, setActiveTab }) {
                 <h1 className="font-serif font-bold text-sm tracking-wider text-washi whitespace-nowrap leading-tight">
                   御朱印めぐり
                 </h1>
-                <p className="text-[9px] text-washi/70 flex items-center gap-0.5 truncate leading-tight">
+                <p className="text-[9px] text-washi/75 flex items-center gap-1 truncate leading-tight">
                   <MapPin className="w-2.5 h-2.5 text-shuiro shrink-0" />
-                  <span className="truncate">{statusMessage}</span>
+                  <span className="truncate">
+                    参拝済 {visitedPlaceCount}社寺 ・ お気に入り {(favoriteRecords || []).length}件
+                  </span>
                 </p>
               </div>
             </div>
@@ -626,7 +614,7 @@ function AppContent({ activeTab, setActiveTab }) {
                 type="button"
                 onClick={() => setIsAddPastModalOpen(true)}
                 className="py-1.5 px-2.5 rounded-xl bg-shuiro border border-kin/70 text-washi text-[11px] font-serif font-bold flex items-center gap-1 active:scale-95 transition shadow whitespace-nowrap"
-                title="過去の御朱印を写真・日付・場所で登録"
+                title="御朱印を写真・日付・住所で登録"
               >
                 <PlusCircle className="w-3.5 h-3.5 text-kin shrink-0" />
                 <span>追加</span>
@@ -656,34 +644,31 @@ function AppContent({ activeTab, setActiveTab }) {
           {activeTab === 'map' && (
             <MapView
               userLocation={userLocation}
-              searchCenter={searchCenter}
-              spots={mergedSpots}
+              spots={mySpots}
               visitMap={visitMap}
               favoriteMap={favoriteMap}
-              selectedSpot={selectedSpot}
+              selectedSpot={liveSelectedSpot}
               onSelectSpot={handleSelectSpot}
-              onFlyToSpot={handleSelectSpot}
               filterType={filterType}
               onFilterChange={setFilterType}
-              selectedFavPrefecture={selectedFavPrefecture}
-              onChangeFavPrefecture={setSelectedFavPrefecture}
-              favFitTrigger={favFitTrigger}
-              isLoading={isLoadingOverpass}
-              onRefreshNearby={() => loadNearbySpots(searchCenter.lat, searchCenter.lng)}
-              onSearchMapCenter={(lat, lng) => loadNearbySpots(lat, lng)}
+              selectedPrefecture={selectedMapPrefecture}
+              onChangePrefecture={setSelectedMapPrefecture}
+              fitTrigger={mapFitTrigger}
               flyTarget={flyTarget}
               onRecenterUser={handleRecenterUser}
-              searchRadiusKm={searchRadiusKm}
-              onChangeRadius={handleChangeRadius}
               isCoupleConnected={isCoupleConnected}
               onQuickSyncCouple={handleQuickSyncCouple}
+              isRepairingCoords={isRepairingCoords}
+              onRepairCoordinates={() =>
+                runCoordinateRepair({ forceAll: true, notifyIfNone: true })
+              }
             />
           )}
 
           {activeTab === 'concierge' && (
             <AiConciergeView
               userLocation={userLocation}
-              spots={mergedSpots}
+              spots={mySpots}
               favorites={favoriteRecords || []}
               visitMap={visitMap}
               onSelectSpotOnMap={handleSelectSpot}
@@ -698,7 +683,7 @@ function AppContent({ activeTab, setActiveTab }) {
             <AlbumView
               visitRecords={visitRecords || []}
               books={goshuinBooks || []}
-              allSpots={mergedSpots}
+              allSpots={mySpots}
               onSelectSpotOnMap={() => setActiveTab('map')}
               onOpenSpotDetail={handleOpenSpotDetailFromAlbum}
               onOpenAddPastModal={(bookId = '') => {
@@ -710,7 +695,7 @@ function AppContent({ activeTab, setActiveTab }) {
           )}
         </main>
 
-        {/* 画面下部の軽量トースト通知（お気に入り追加・メモ保存・共有更新を即フィードバック） */}
+        {/* 画面下部の軽量トースト通知 */}
         {toastState && (
           <div className="pointer-events-none fixed bottom-20 left-1/2 -translate-x-1/2 z-[1400] w-max max-w-[90vw] animate-slide-up">
             <div className="px-3.5 py-2 rounded-full bg-sumi/95 text-washi border border-kin/70 shadow-2xl flex items-center gap-1.5 text-xs font-serif font-bold backdrop-blur-md">
@@ -720,7 +705,7 @@ function AppContent({ activeTab, setActiveTab }) {
           </div>
         )}
 
-        {/* 下部タブバー（シンプル3タブ：探す / 行きたい / 御朱印帳） */}
+        {/* 下部タブバー（シンプル3タブ：マップ / 行きたい / 御朱印帳） */}
         <nav
           className={`bg-sumi text-washi border-t border-kin/40 px-3 safe-bottom-nav shrink-0 z-30 ${
             isIOS ? 'pt-1.5' : 'pt-2'
@@ -736,8 +721,8 @@ function AppContent({ activeTab, setActiveTab }) {
                   : 'text-washi/70 hover:text-washi'
               }`}
             >
-              <Compass className="w-4 h-4" />
-              <span>探す</span>
+              <MapPin className="w-4 h-4" />
+              <span>マップ</span>
             </button>
 
             <button
@@ -863,6 +848,30 @@ function AppContent({ activeTab, setActiveTab }) {
                   type="button"
                   onClick={() => {
                     setIsSettingsMenuOpen(false);
+                    runCoordinateRepair({ forceAll: true, notifyIfNone: true });
+                  }}
+                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-shuiro flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-shuiro text-washi flex items-center justify-center shrink-0">
+                      <MapPin className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-serif font-bold text-xs text-sumi">
+                        登録済み社寺の地図位置を再補正
+                      </p>
+                      <p className="text-[10px] text-sumi-muted truncate">
+                        国土地理院データで住所とピン位置のズレを全件チェック
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[10px] text-shuiro font-bold shrink-0">実行 →</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsMenuOpen(false);
                     setIsAiModalOpen(true);
                   }}
                   className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-kin flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
@@ -932,7 +941,20 @@ function AppContent({ activeTab, setActiveTab }) {
               setSelectedSpot(null);
               setSelectedEntryIdForSheet('');
             }}
-            onSaved={() => {}}
+            onSaved={(updated) => {
+              if (updated && Number.isFinite(updated.lat) && Number.isFinite(updated.lng)) {
+                setSelectedSpot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        address: updated.address || prev.address,
+                        lat: updated.lat,
+                        lng: updated.lng
+                      }
+                    : prev
+                );
+              }
+            }}
             onOpenAiSettings={() => setIsAiModalOpen(true)}
           />
         )}
@@ -944,7 +966,7 @@ function AppContent({ activeTab, setActiveTab }) {
             setPastModalDefaultBookId('');
           }}
           defaultBookId={pastModalDefaultBookId}
-          allSpots={mergedSpots}
+          allSpots={mySpots}
           books={goshuinBooks || []}
           userLocation={userLocation}
           onRegistered={() => setActiveTab('album')}
@@ -957,6 +979,9 @@ function AppContent({ activeTab, setActiveTab }) {
           onSyncSuccess={(res) => {
             setIsCoupleConnected(!res.disconnected);
             if (res.hasApiKeyNow) setHasApiKey(true);
+            if (!res.disconnected) {
+              runCoordinateRepair({ forceAll: false });
+            }
           }}
         />
 
@@ -974,6 +999,7 @@ function AppContent({ activeTab, setActiveTab }) {
           onImportSuccess={() => {
             setIsCoupleConnected(Boolean(getSavedCouplePasscode()));
             setHasApiKey(Boolean(getGeminiApiKey()));
+            runCoordinateRepair({ forceAll: false });
             setActiveTab('album');
           }}
         />
