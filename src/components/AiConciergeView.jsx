@@ -36,7 +36,9 @@ import {
   groupFavoritesByPrefecture,
   saveFavoriteSpot,
   removeFavoriteSpot,
-  toFiniteCoord
+  toFiniteCoord,
+  findRegisteredSimilarSpots,
+  normalizeSpotName
 } from '../db/database.js';
 import {
   searchShrineCandidatesByName,
@@ -54,6 +56,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 export default function AiConciergeView({
   userLocation,
   spots = [],
+  allVisits = [],
   favorites = [],
   visitMap = {},
   onSelectSpotOnMap,
@@ -248,6 +251,13 @@ export default function AiConciergeView({
     };
   }, [quickQuery, quickAreaFilter]);
 
+  // クイック検索欄に入力中の社寺名と一致する過去の登録済み社寺（参拝済・お気に入り済）
+  const quickPastMatches = useMemo(() => {
+    const q = quickQuery.trim();
+    if (q.length < 1) return [];
+    return findRegisteredSimilarSpots(q, allVisits, favorites);
+  }, [quickQuery, allVisits, favorites]);
+
   const handleAddCandidateToFavorite = async (cand) => {
     const pref = cand.prefecture || extractPrefectureFromSpot(cand);
     let finalLat = toFiniteCoord(cand.lat);
@@ -270,11 +280,27 @@ export default function AiConciergeView({
       }
     }
 
+    // すでに参拝済みの同名社寺が600m以内にあればそのIDを再利用（重複ID分裂を防止）
+    let finalId = cand.id;
+    const candNorm = normalizeSpotName(cand.name);
+    if (candNorm && finalLat !== undefined && finalLng !== undefined) {
+      const matchedExisting = spots.find(
+        (s) =>
+          normalizeSpotName(s.name) === candNorm &&
+          s.lat !== undefined &&
+          s.lng !== undefined &&
+          calcDistanceMeters(s.lat, s.lng, finalLat, finalLng) <= 600
+      );
+      if (matchedExisting) {
+        finalId = matchedExisting.id;
+      }
+    }
+
     pendingPrefSelectionRef.current = pref;
     setSelectedPrefecture(pref);
     await saveFavoriteSpot({
       ...cand,
-      id: cand.id,
+      id: finalId,
       prefecture: pref,
       lat: finalLat,
       lng: finalLng
@@ -468,86 +494,174 @@ export default function AiConciergeView({
                 />
               </div>
 
-              {/* クイック検索候補リスト */}
-              {quickQuery.trim().length >= 2 && (
-                <div className="rounded-xl border border-kin/50 bg-washi max-h-48 overflow-y-auto divide-y divide-washi-border shadow-inner">
-                  {isQuickSearching ? (
-                    <div className="p-3 text-center text-xs text-sumi-muted flex items-center justify-center gap-1.5">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-shuiro" />
-                      <span>全国の神社・お寺から「{quickQuery.trim()}」を検索中...</span>
-                    </div>
-                  ) : quickCandidates.length === 0 ? (
-                    <div className="p-2.5 text-center text-[11px] text-sumi-muted">
-                      候補が見つかりませんでした。県名や正式名称でお試しください。
-                    </div>
-                  ) : (
-                    quickCandidates.map((cand) => {
-                      const isFav = favorites.some((f) => f.spotId === cand.id);
-                      const pref = cand.prefecture || extractPrefectureFromSpot(cand);
-                      return (
-                        <div
-                          key={cand.id}
-                          className="p-2 flex items-center justify-between gap-2 hover:bg-washi-dark/60"
-                        >
+              {/* クイック検索候補リスト（登録済みの同名・類似社寺を最優先で明示し重複追加を防止） */}
+              {(quickQuery.trim().length >= 2 || quickPastMatches.length > 0) && (
+                <div className="rounded-xl border border-kin/50 bg-washi max-h-56 overflow-y-auto divide-y divide-washi-border shadow-inner">
+                  {quickPastMatches.length > 0 && (
+                    <>
+                      <div className="px-2.5 py-1 bg-amber-100/90 text-amber-950 text-[10px] font-serif font-bold flex items-center gap-1 sticky top-0 z-10">
+                        <CheckCircle2 className="w-3 h-3 text-shuiro shrink-0" />
+                        <span>登録済みの同名・類似社寺（{quickPastMatches.length}件）</span>
+                      </div>
+                      {quickPastMatches.map((item) => {
+                        const favId = item.favoriteSpotId || item.id;
+                        const isFav = Boolean(
+                          item.isFavorite || favorites.some((f) => f.spotId === favId)
+                        );
+                        return (
                           <div
-                            onClick={() =>
-                              onSelectSpotOnMap({
-                                ...cand,
-                                id: cand.id,
-                                prefecture: pref
-                              })
-                            }
-                            className="min-w-0 flex-1 cursor-pointer"
+                            key={`past-${item.id}`}
+                            className="p-2 flex items-center justify-between gap-2 bg-amber-50/70 hover:bg-amber-100/60"
                           >
-                            <div className="flex items-center gap-1 flex-wrap">
-                              <span
-                                className={`px-1.5 py-0.2 rounded text-[9px] font-bold text-washi ${
-                                  cand.type === 'temple' ? 'bg-tera' : 'bg-shuiro'
-                                }`}
-                              >
-                                {cand.type === 'temple' ? '寺院' : '神社'}
-                              </span>
-                              <span className="px-1.5 py-0.2 rounded bg-kin/25 text-sumi font-serif font-bold text-[10px]">
-                                {pref}
-                              </span>
-                              <span className="font-serif font-bold text-xs text-sumi truncate">
-                                {cand.name}
-                              </span>
-                            </div>
-                            <p className="text-[10px] text-sumi-muted truncate mt-0.5">
-                              {cand.address}
-                            </p>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (isFav) {
-                                await removeFavoriteSpot(cand.id);
-                                emitToast(`「${cand.name}」をお気に入りから解除しました`);
-                              } else {
-                                await handleAddCandidateToFavorite(cand);
+                            <div
+                              onClick={() =>
+                                onSelectSpotOnMap({
+                                  ...item,
+                                  id: item.placeId || item.id
+                                })
                               }
-                            }}
-                            className={`px-2.5 py-1 rounded-lg text-[10px] font-serif font-bold flex items-center gap-1 shrink-0 transition border ${
-                              isFav
-                                ? 'bg-amber-400 text-sumi border-amber-600'
-                                : 'bg-sumi text-kin border-kin/50 hover:bg-sumi-light'
-                            }`}
-                          >
-                            {isFav ? (
-                              <>
-                                <Star className="w-3 h-3 fill-sumi text-sumi" /> 追加済
-                              </>
-                            ) : (
-                              <>
-                                <Plus className="w-3 h-3" /> お気に入り追加
-                              </>
-                            )}
-                          </button>
+                              className="min-w-0 flex-1 cursor-pointer"
+                            >
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {item.isVisited && (
+                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-shuiro text-washi">
+                                    参拝済 {item.visitCount}枚
+                                  </span>
+                                )}
+                                {item.prefecture && item.prefecture !== '未分類' && (
+                                  <span className="px-1.5 py-0.2 rounded bg-kin/25 text-sumi font-serif font-bold text-[10px]">
+                                    {item.prefecture}
+                                  </span>
+                                )}
+                                <span className="font-serif font-bold text-xs text-sumi truncate">
+                                  {item.name}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-sumi-muted truncate mt-0.5">
+                                {item.address}
+                              </p>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (isFav) {
+                                  await removeFavoriteSpot(favId);
+                                  emitToast(`「${item.name}」をお気に入りから解除しました`);
+                                } else {
+                                  await handleAddCandidateToFavorite(item);
+                                }
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-serif font-bold flex items-center gap-1 shrink-0 transition border ${
+                                isFav
+                                  ? 'bg-violet-600 text-white border-amber-400'
+                                  : 'bg-sumi text-kin border-kin/50 hover:bg-sumi-light'
+                              }`}
+                            >
+                              {isFav ? (
+                                <>
+                                  <Star className="w-3 h-3 fill-amber-300 text-amber-300" /> 登録済
+                                </>
+                              ) : (
+                                <>
+                                  <Plus className="w-3 h-3" /> お気に入り
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </>
+                  )}
+
+                  {quickQuery.trim().length >= 2 && (
+                    <>
+                      {quickPastMatches.length > 0 && (
+                        <div className="px-2.5 py-1 bg-washi-dark/80 text-sumi-muted text-[10px] font-serif font-bold">
+                          全国の検索候補
                         </div>
-                      );
-                    })
+                      )}
+                      {isQuickSearching ? (
+                        <div className="p-3 text-center text-xs text-sumi-muted flex items-center justify-center gap-1.5">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-shuiro" />
+                          <span>全国の神社・お寺から「{quickQuery.trim()}」を検索中...</span>
+                        </div>
+                      ) : quickCandidates.length === 0 ? (
+                        <div className="p-2.5 text-center text-[11px] text-sumi-muted">
+                          候補が見つかりませんでした。県名や正式名称でお試しください。
+                        </div>
+                      ) : (
+                        quickCandidates
+                          .filter((cand) => !quickPastMatches.some((p) => p.id === cand.id))
+                          .map((cand) => {
+                            const isFav = favorites.some((f) => f.spotId === cand.id);
+                            const pref = cand.prefecture || extractPrefectureFromSpot(cand);
+                            return (
+                              <div
+                                key={cand.id}
+                                className="p-2 flex items-center justify-between gap-2 hover:bg-washi-dark/60"
+                              >
+                                <div
+                                  onClick={() =>
+                                    onSelectSpotOnMap({
+                                      ...cand,
+                                      id: cand.id,
+                                      prefecture: pref
+                                    })
+                                  }
+                                  className="min-w-0 flex-1 cursor-pointer"
+                                >
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded text-[9px] font-bold text-washi ${
+                                        cand.type === 'temple' ? 'bg-tera' : 'bg-shuiro'
+                                      }`}
+                                    >
+                                      {cand.type === 'temple' ? '寺院' : '神社'}
+                                    </span>
+                                    <span className="px-1.5 py-0.2 rounded bg-kin/25 text-sumi font-serif font-bold text-[10px]">
+                                      {pref}
+                                    </span>
+                                    <span className="font-serif font-bold text-xs text-sumi truncate">
+                                      {cand.name}
+                                    </span>
+                                  </div>
+                                  <p className="text-[10px] text-sumi-muted truncate mt-0.5">
+                                    {cand.address}
+                                  </p>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (isFav) {
+                                      await removeFavoriteSpot(cand.id);
+                                      emitToast(`「${cand.name}」をお気に入りから解除しました`);
+                                    } else {
+                                      await handleAddCandidateToFavorite(cand);
+                                    }
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-serif font-bold flex items-center gap-1 shrink-0 transition border ${
+                                    isFav
+                                      ? 'bg-violet-600 text-white border-amber-400'
+                                      : 'bg-sumi text-kin border-kin/50 hover:bg-sumi-light'
+                                  }`}
+                                >
+                                  {isFav ? (
+                                    <>
+                                      <Star className="w-3 h-3 fill-amber-300 text-amber-300" /> 追加済
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Plus className="w-3 h-3" /> お気に入り追加
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })
+                      )}
+                    </>
                   )}
                 </div>
               )}

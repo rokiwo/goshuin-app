@@ -28,7 +28,8 @@ import {
   toggleFavoriteSpot,
   extractPrefectureFromSpot,
   groupFavoritesByPrefecture,
-  toFiniteCoord
+  toFiniteCoord,
+  normalizeSpotName
 } from '../db/database.js';
 import { emitToast } from '../utils/toast.js';
 
@@ -194,8 +195,8 @@ function MapController({ targetCoord, boundsTarget, onMapBlankClick }) {
 
     const bounds = L.latLngBounds(valid.map((c) => [c.lat, c.lng]));
     map.fitBounds(bounds, {
-      paddingTopLeft: [34, 150],
-      paddingBottomRight: [34, 48],
+      paddingTopLeft: [28, 128],
+      paddingBottomRight: [48, 52],
       maxZoom: 14,
       animate: true
     });
@@ -390,7 +391,7 @@ export default function MapView({
     };
   }, [searchQuery]);
 
-  // 検索結果の候補を正確なGSI座標へ補正してから詳細＆マップ移動
+  // 検索結果の候補を正確なGSI座標へ補正し、既存の参拝済・お気に入り社寺と同一ならIDも統一する
   const resolveAccurateCandidate = async (cand) => {
     const existingMine = enrichedSpots.find((s) => s.id === cand.id);
     if (existingMine) return existingMine;
@@ -412,6 +413,19 @@ export default function MapView({
           }
         }
       }
+    }
+
+    // すでに登録済みの同名社寺が600m以内にあればそのIDを再利用（重複登録・ID分裂を防止）
+    const candNorm = normalizeSpotName(cand.name);
+    if (candNorm && finalLat !== undefined && finalLng !== undefined) {
+      const nearExisting = enrichedSpots.find(
+        (s) =>
+          normalizeSpotName(s.name) === candNorm &&
+          s.lat !== undefined &&
+          s.lng !== undefined &&
+          calcDistanceMeters(s.lat, s.lng, finalLat, finalLng) <= 600
+      );
+      if (nearExisting) return nearExisting;
     }
 
     const pref = detectPrefFromAddress(addr) || cand.prefecture || extractPrefectureFromSpot(cand);
@@ -585,8 +599,8 @@ export default function MapView({
 
   return (
     <div className="relative w-full h-full flex flex-col overflow-hidden">
-      {/* 上部フローティング：検索バー ＋ 種別フィルタ ＋ 都道府県切替 */}
-      <div className="absolute top-2 left-2.5 right-2.5 z-30 flex flex-col gap-1.5 pointer-events-none">
+      {/* 上部フローティング：検索バー ＋ 種別フィルタ ＋ 都道府県切替（コンパクト設計） */}
+      <div className="absolute top-2 left-2 right-2 z-30 flex flex-col gap-1 pointer-events-none">
         {/* 1行目：検索バー（マイスポット検索 ＋ 全国社寺・住所コピペ検索） */}
         <div className="relative pointer-events-auto">
           <div className="flex items-center gap-1.5 bg-washi/95 backdrop-blur-md px-3 py-1.5 rounded-2xl border-2 border-kin shadow-lg">
@@ -688,78 +702,109 @@ export default function MapView({
                       </p>
                     </div>
                   ) : (
-                    visibleResults.map((cand) => {
-                      const matchedMine = enrichedSpots.find((s) => s.id === cand.id);
-                      const isFav = Boolean(
-                        matchedMine?.isFavorite || favoriteMap[cand.id]
+                    (() => {
+                      const mineList = visibleResults.filter((cand) =>
+                        enrichedSpots.some((s) => s.id === cand.id)
                       );
-                      const isVisited = Boolean(
-                        matchedMine?.isVisited || visitMap[cand.id]?.visited
+                      const externalList = visibleResults.filter(
+                        (cand) => !enrichedSpots.some((s) => s.id === cand.id)
                       );
-                      const pref =
-                        detectPrefFromAddress(cand.address || '') ||
-                        cand.prefecture ||
-                        extractPrefectureFromSpot(cand);
 
-                      return (
-                        <div
-                          key={cand.id}
-                          onClick={() => handlePickSearchResult(cand)}
-                          className="p-2.5 hover:bg-washi-dark/70 transition flex items-center justify-between gap-2 cursor-pointer"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold text-washi ${
-                                  cand.type === 'temple' ? 'bg-tera' : 'bg-shuiro'
-                                }`}
-                              >
-                                {cand.type === 'temple' ? '寺院' : '神社'}
-                              </span>
-                              {pref && pref !== '未分類' && (
-                                <span className="px-1.5 py-0.5 rounded bg-kin/25 text-sumi font-serif font-bold text-[10px]">
-                                  {pref}
-                                </span>
-                              )}
-                              <span className="font-serif font-bold text-xs text-sumi truncate">
-                                {cand.name}
-                              </span>
-                              {isVisited && (
-                                <span className="text-[9px] px-1.5 py-0.2 rounded bg-shuiro/15 text-shuiro font-bold">
-                                  参拝済
-                                </span>
-                              )}
-                              {!isVisited && isFav && (
-                                <span className="text-[9px] px-1.5 py-0.2 rounded bg-violet-100 text-violet-700 font-bold">
-                                  未参拝★
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[10px] text-sumi-muted truncate mt-0.5 flex items-center gap-1">
-                              <MapPin className="w-2.5 h-2.5 text-shuiro shrink-0" />
-                              <span>{cand.address || pref}</span>
-                            </p>
-                          </div>
+                      const renderCandidateRow = (cand, isRegisteredRow = false) => {
+                        const matchedMine = enrichedSpots.find((s) => s.id === cand.id);
+                        const isFav = Boolean(matchedMine?.isFavorite || favoriteMap[cand.id]);
+                        const isVisited = Boolean(
+                          matchedMine?.isVisited || visitMap[cand.id]?.visited
+                        );
+                        const pref =
+                          detectPrefFromAddress(cand.address || '') ||
+                          cand.prefecture ||
+                          extractPrefectureFromSpot(cand);
 
-                          <button
-                            type="button"
-                            onClick={(e) => handleToggleFavFromSearch(e, cand)}
-                            className={`px-2.5 py-1.5 rounded-xl border text-[10px] font-serif font-bold flex items-center gap-1 shrink-0 active:scale-95 transition ${
-                              isFav
-                                ? 'bg-violet-600 text-white border-amber-400 shadow-sm'
-                                : 'bg-washi border-kin/50 text-sumi hover:border-violet-500'
+                        return (
+                          <div
+                            key={cand.id}
+                            onClick={() => handlePickSearchResult(cand)}
+                            className={`p-2.5 transition flex items-center justify-between gap-2 cursor-pointer ${
+                              isRegisteredRow
+                                ? 'bg-amber-50/75 hover:bg-amber-100/70'
+                                : 'hover:bg-washi-dark/70'
                             }`}
                           >
-                            <Star
-                              className={`w-3.5 h-3.5 ${
-                                isFav ? 'fill-amber-300 text-amber-300' : 'text-amber-500'
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold text-washi ${
+                                    cand.type === 'temple' ? 'bg-tera' : 'bg-shuiro'
+                                  }`}
+                                >
+                                  {cand.type === 'temple' ? '寺院' : '神社'}
+                                </span>
+                                {pref && pref !== '未分類' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-kin/25 text-sumi font-serif font-bold text-[10px]">
+                                    {pref}
+                                  </span>
+                                )}
+                                <span className="font-serif font-bold text-xs text-sumi truncate">
+                                  {cand.name}
+                                </span>
+                                {isVisited && (
+                                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-shuiro/15 text-shuiro font-bold">
+                                    参拝済
+                                  </span>
+                                )}
+                                {!isVisited && isFav && (
+                                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-violet-100 text-violet-700 font-bold">
+                                    未参拝★
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-sumi-muted truncate mt-0.5 flex items-center gap-1">
+                                <MapPin className="w-2.5 h-2.5 text-shuiro shrink-0" />
+                                <span>{cand.address || pref}</span>
+                              </p>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={(e) => handleToggleFavFromSearch(e, cand)}
+                              className={`px-2.5 py-1.5 rounded-xl border text-[10px] font-serif font-bold flex items-center gap-1 shrink-0 active:scale-95 transition ${
+                                isFav
+                                  ? 'bg-violet-600 text-white border-amber-400 shadow-sm'
+                                  : 'bg-washi border-kin/50 text-sumi hover:border-violet-500'
                               }`}
-                            />
-                            <span>{isFav ? '登録済' : 'お気に入り'}</span>
-                          </button>
-                        </div>
+                            >
+                              <Star
+                                className={`w-3.5 h-3.5 ${
+                                  isFav ? 'fill-amber-300 text-amber-300' : 'text-amber-500'
+                                }`}
+                              />
+                              <span>{isFav ? '登録済' : 'お気に入り'}</span>
+                            </button>
+                          </div>
+                        );
+                      };
+
+                      return (
+                        <>
+                          {mineList.length > 0 && (
+                            <>
+                              <div className="px-2.5 py-1 bg-amber-100/90 text-amber-950 text-[10px] font-serif font-bold flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3 text-shuiro shrink-0" />
+                                <span>登録済みの同名・類似社寺（{mineList.length}件）</span>
+                              </div>
+                              {mineList.map((cand) => renderCandidateRow(cand, true))}
+                            </>
+                          )}
+                          {externalList.length > 0 && mineList.length > 0 && (
+                            <div className="px-2.5 py-1 bg-washi-dark/80 text-sumi-muted text-[10px] font-serif font-bold">
+                              全国の検索候補（{externalList.length}件）
+                            </div>
+                          )}
+                          {externalList.map((cand) => renderCandidateRow(cand, false))}
+                        </>
                       );
-                    })
+                    })()
                   )}
                 </div>
               );
@@ -934,38 +979,38 @@ export default function MapView({
         ) : null}
       </div>
 
-      {/* 右端フローティングのコンパクト操作ボタン（現在地・地図切替・位置再補正） */}
+      {/* 右下フローティングの親指操作ボタン群（下カード撤去後の空きスペースへ配置・上部バーと絶対に被らない） */}
       {!isSearchOpen && (
-        <div className="absolute right-2.5 top-36 z-20 flex flex-col gap-1.5 pointer-events-auto">
-          <button
-            type="button"
-            onClick={onRecenterUser}
-            title="現在地へ移動"
-            className="w-8 h-8 rounded-full bg-washi/95 text-sumi border border-kin shadow-lg flex items-center justify-center active:scale-95 transition"
-          >
-            <Navigation className="w-3.5 h-3.5 text-shuiro" />
-          </button>
-
-          <button
-            type="button"
-            onClick={cycleTileStyle}
-            title={`地図切替（現在: ${currentTile.label}）`}
-            className="w-8 h-8 rounded-full bg-washi/95 text-sumi border border-kin shadow-lg flex items-center justify-center active:scale-95 transition"
-          >
-            <Layers className="w-3.5 h-3.5 text-sumi" />
-          </button>
-
+        <div className="absolute right-2.5 bottom-3 z-20 flex flex-col gap-2 pointer-events-auto">
           {onRepairCoordinates && (
             <button
               type="button"
               onClick={onRepairCoordinates}
               disabled={isRepairingCoords}
               title="全社寺のピン位置を住所から再確認・補正"
-              className="w-8 h-8 rounded-full bg-sumi/90 text-kin border border-kin/60 shadow-lg flex items-center justify-center active:scale-95 transition disabled:opacity-60"
+              className="w-9 h-9 rounded-full bg-sumi/90 text-kin border border-kin/60 shadow-lg flex items-center justify-center active:scale-95 transition disabled:opacity-60"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRepairingCoords ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${isRepairingCoords ? 'animate-spin' : ''}`} />
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={cycleTileStyle}
+            title={`地図切替（現在: ${currentTile.label}）`}
+            className="w-9 h-9 rounded-full bg-washi/95 text-sumi border border-kin shadow-lg flex items-center justify-center active:scale-95 transition"
+          >
+            <Layers className="w-4 h-4 text-sumi" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onRecenterUser}
+            title="現在地へ移動"
+            className="w-9 h-9 rounded-full bg-washi/95 text-sumi border-2 border-kin shadow-lg flex items-center justify-center active:scale-95 transition"
+          >
+            <Navigation className="w-4 h-4 text-shuiro" />
+          </button>
         </div>
       )}
 

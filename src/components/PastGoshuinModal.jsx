@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import confetti from 'canvas-confetti';
 import {
   X,
@@ -14,7 +14,11 @@ import {
   BookOpen,
   Layers,
   ChevronLeft,
-  Trash2
+  Trash2,
+  AlertTriangle,
+  History,
+  Star,
+  CheckCircle2
 } from 'lucide-react';
 import {
   db,
@@ -25,7 +29,8 @@ import {
   suggestGroupNameForSpot,
   getAllCustomGroupNames,
   formatLocalDateIso,
-  toFiniteCoord
+  toFiniteCoord,
+  findRegisteredSimilarSpots
 } from '../db/database.js';
 import {
   extractPastGoshuinFromPhoto,
@@ -47,7 +52,9 @@ import { geocodeJapaneseAddress } from '../services/accurateGeocoder.js';
 export default function PastGoshuinModal({
   isOpen,
   onClose,
-  allSpots,
+  allSpots = [],
+  allVisits = [],
+  favorites = [],
   books = [],
   defaultBookId = '',
   userLocation,
@@ -63,6 +70,10 @@ export default function PastGoshuinModal({
   const [selectedBookId, setSelectedBookId] = useState('');
   const [groupNameText, setGroupNameText] = useState('');
   const [existingGroupNames, setExistingGroupNames] = useState([]);
+
+  // 過去の登録済み同名・類似社寺候補の選択＆重複確認ステート
+  const [selectedPastSpot, setSelectedPastSpot] = useState(null);
+  const [duplicateConfirmTarget, setDuplicateConfirmTarget] = useState(null);
 
   // 全国社寺・同名神社の住所候補ステート
   const [areaFilter, setAreaFilter] = useState('');
@@ -104,6 +115,8 @@ export default function PastGoshuinModal({
       setAreaFilter('');
       setCandidates([]);
       setSelectedCandidate(null);
+      setSelectedPastSpot(null);
+      setDuplicateConfirmTarget(null);
       setErrorMsg('');
 
       const initialBook =
@@ -129,6 +142,28 @@ export default function PastGoshuinModal({
 
   // 社寺名から巡拝グループ候補を算出
   const suggestedGroup = suggestGroupNameForSpot(spotName);
+
+  // ★過去にすでに登録済み（参拝済・お気に入り）の同じ名前・類似名の社寺候補をリアルタイム抽出
+  const pastRegisteredMatches = useMemo(() => {
+    const clean = spotName.trim();
+    if (!clean) return [];
+    return findRegisteredSimilarSpots(clean, allVisits, favorites);
+  }, [spotName, allVisits, favorites]);
+
+  // YYYY-MM-DD を「2026年10月18日」形式に整形
+  const formatJapaneseDate = (isoStr) => {
+    if (!isoStr) return '記録済';
+    const parts = isoStr.split('-');
+    if (parts.length !== 3) return isoStr;
+    return `${parts[0]}年${Number(parts[1])}月${Number(parts[2])}日`;
+  };
+
+  // 同じ社寺＋同じ日付で既に登録済みかチェック
+  const formattedTargetDate = formatJapaneseDate(visitedDateIso);
+  const isSameDateAlreadyRegistered = Boolean(
+    selectedPastSpot &&
+      selectedPastSpot.visitDates?.includes(formattedTargetDate)
+  );
 
   // 神社・お寺の名前（または地域絞り込み）が入力されたら全国の同名社寺＆住所候補を「現在地から近い順」に自動検索
   useEffect(() => {
@@ -173,12 +208,26 @@ export default function PastGoshuinModal({
 
   if (!isOpen) return null;
 
-  // YYYY-MM-DD を「2026年10月18日」形式に整形
-  const formatJapaneseDate = (isoStr) => {
-    if (!isoStr) return '記録済';
-    const parts = isoStr.split('-');
-    if (parts.length !== 3) return isoStr;
-    return `${parts[0]}年${Number(parts[1])}月${Number(parts[2])}日`;
+  // 過去の登録済み社寺候補をタップしたときの反映処理（重複登録防止・2枚目以降の確実な紐づけ）
+  const handleSelectPastSpot = (pastItem) => {
+    setSelectedPastSpot(pastItem);
+    setDuplicateConfirmTarget(null);
+    setSelectedCandidate({
+      id: pastItem.placeId || pastItem.id,
+      name: pastItem.name,
+      type: pastItem.type,
+      denomination: pastItem.denomination,
+      address: pastItem.address,
+      lat: pastItem.lat,
+      lng: pastItem.lng,
+      sampleGoshuin: pastItem.sampleGoshuin
+    });
+    setSpotName(pastItem.name);
+    setSpotType(pastItem.type || inferSpotTypeFromName(pastItem.name, spotType));
+    if (pastItem.address) setAddressText(pastItem.address);
+    if (pastItem.groupName && !groupNameText.trim()) {
+      setGroupNameText(pastItem.groupName);
+    }
   };
 
   // 写真選択時の処理
@@ -253,6 +302,8 @@ export default function PastGoshuinModal({
   // 住所候補をタップしたときの反映処理
   const handleSelectCandidate = (cand) => {
     setSelectedCandidate(cand);
+    setSelectedPastSpot(null);
+    setDuplicateConfirmTarget(null);
     setSpotName(cand.name);
     setSpotType(cand.type || inferSpotTypeFromName(cand.name, spotType));
     setAddressText(cand.address || '');
@@ -276,23 +327,61 @@ export default function PastGoshuinModal({
     }
   };
 
-  // 入力された寺社・選択された住所候補をもとに保存
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  // 入力された寺社・選択された過去候補/住所候補をもとに保存
+  const executeSaveRecord = async ({ forcedPastSpot = null, allowNewSeparateSpot = false } = {}) => {
     const cleanName = spotName.trim();
     if (!cleanName) {
       setErrorMsg('神社・お寺の名前を入力してください。');
       return;
     }
 
+    const activePastSpot = forcedPastSpot || selectedPastSpot;
+
+    // 重複登録ガード：過去の完全一致社寺があるのに未選択のまま登録しようとした場合、確認パネルを表示
+    if (!activePastSpot && !allowNewSeparateSpot) {
+      const exactPast = pastRegisteredMatches.find((m) => m.isExactMatch);
+      if (exactPast) {
+        const cleanAddr = addressText.trim();
+        const isClearlyDifferentPref =
+          cleanAddr &&
+          exactPast.prefecture &&
+          exactPast.prefecture !== '未分類' &&
+          !cleanAddr.includes(exactPast.prefecture) &&
+          /(?:北海道|東京都|(?:京都|大阪)府|.{2,3}県)/.test(cleanAddr);
+        if (!isClearlyDifferentPref) {
+          setDuplicateConfirmTarget(exactPast);
+          return;
+        }
+      }
+    }
+
+    setDuplicateConfirmTarget(null);
     setIsSaving(true);
     setErrorMsg('');
 
     try {
       let targetSpot = null;
 
+      // 0. 過去の登録済み社寺を明示的に選んだ場合はその placeId・座標を確実に再利用（2枚目以降として紐づけ）
+      if (activePastSpot) {
+        targetSpot = {
+          id: activePastSpot.placeId || activePastSpot.id,
+          name: cleanName,
+          type: spotType,
+          denomination:
+            activePastSpot.denomination ||
+            (spotType === 'shrine' ? '神道（神社）' : '仏教（寺院）'),
+          address: addressText.trim() || activePastSpot.address || '日本',
+          lat: toFiniteCoord(activePastSpot.lat),
+          lng: toFiniteCoord(activePastSpot.lng),
+          description: 'マイ御朱印帳に登録された参拝スポットです。',
+          sampleGoshuin: activePastSpot.sampleGoshuin || []
+        };
+      }
+
       // 1. ユーザーが住所候補リストから選択している場合はその座標・住所を優先使用
       if (
+        !targetSpot &&
         selectedCandidate &&
         selectedCandidate.name === cleanName &&
         typeof selectedCandidate.lat === 'number' &&
@@ -344,8 +433,8 @@ export default function PastGoshuinModal({
         }
       }
 
-      // 2. 候補未選択の場合は、既存スポット一覧で名前＆住所が一致するものを探す
-      if (!targetSpot) {
+      // 2. 候補未選択の場合は、既存スポット一覧で名前＆住所が一致するものを探す（別社寺として新規登録指定時はスキップ）
+      if (!targetSpot && !allowNewSeparateSpot) {
         const cleanAddr = addressText.trim();
         const sameNameSpots = allSpots.filter(
           (s) =>
@@ -477,6 +566,8 @@ export default function PastGoshuinModal({
       setGroupNameText('');
       setCandidates([]);
       setSelectedCandidate(null);
+      setSelectedPastSpot(null);
+      setDuplicateConfirmTarget(null);
       if (onRegistered) onRegistered(targetSpot, savedRecord);
       onClose();
     } catch (err) {
@@ -484,6 +575,11 @@ export default function PastGoshuinModal({
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    executeSaveRecord();
   };
 
   return (
@@ -676,6 +772,8 @@ export default function PastGoshuinModal({
                   const val = e.target.value;
                   setSpotName(val);
                   setSelectedCandidate(null);
+                  setSelectedPastSpot(null);
+                  setDuplicateConfirmTarget(null);
                   if (val.trim()) {
                     setSpotType(inferSpotTypeFromName(val, spotType));
                   }
@@ -699,6 +797,131 @@ export default function PastGoshuinModal({
                 <span>候補検索</span>
               </button>
             </div>
+
+            {/* ★過去の登録済み同名・類似社寺候補ボックス（誤って重複登録するのを防止） */}
+            {pastRegisteredMatches.length > 0 && (
+              <div className="rounded-2xl border-2 border-amber-500 bg-amber-50/95 p-3 space-y-2 shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-serif font-bold text-[11px] text-amber-950 flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    <span>
+                      過去に同じ名前・似た名前の登録があります（{pastRegisteredMatches.length}件）
+                    </span>
+                  </span>
+                  {selectedPastSpot && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPastSpot(null);
+                        setSelectedCandidate(null);
+                      }}
+                      className="text-[10px] font-bold text-amber-800 underline shrink-0"
+                    >
+                      紐づけ解除
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[10px] text-amber-900/85 leading-relaxed">
+                  同じ社寺の2枚目以降（またはお気に入りからの参拝記録）の場合は、下の過去候補をタップすると重複登録を防いで住所・ピン位置もそのまま引き継げます。
+                </p>
+
+                <div className="max-h-44 overflow-y-auto space-y-1.5 pr-0.5">
+                  {pastRegisteredMatches.map((item) => {
+                    const isPicked = selectedPastSpot?.id === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSelectPastSpot(item)}
+                        className={`w-full text-left p-2 rounded-xl border transition flex items-center gap-2.5 ${
+                          isPicked
+                            ? 'bg-amber-200/80 border-shuiro ring-1 ring-shuiro shadow-sm'
+                            : 'bg-washi border-amber-300/80 hover:border-amber-500'
+                        }`}
+                      >
+                        {item.thumbnail ? (
+                          <img
+                            src={item.thumbnail}
+                            alt={item.name}
+                            className="w-10 h-12 rounded-lg object-cover border border-kin/50 shrink-0 bg-washi-dark"
+                          />
+                        ) : (
+                          <div className="w-10 h-12 rounded-lg bg-washi-dark border border-kin/40 flex items-center justify-center shrink-0 text-sm">
+                            {item.type === 'temple' ? '☸️' : '⛩️'}
+                          </div>
+                        )}
+
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {item.isVisited && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-shuiro text-washi text-[9px] font-bold">
+                                <CheckCircle2 className="w-2.5 h-2.5" />
+                                参拝済 {item.visitCount}枚
+                              </span>
+                            )}
+                            {item.isFavorite && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-violet-600 text-white text-[9px] font-bold">
+                                <Star className="w-2.5 h-2.5 fill-amber-300 text-amber-300" />
+                                お気に入り
+                              </span>
+                            )}
+                            {item.prefecture && item.prefecture !== '未分類' && (
+                              <span className="px-1.5 py-0.2 rounded bg-kin/25 text-sumi font-serif font-bold text-[9px]">
+                                {item.prefecture}
+                              </span>
+                            )}
+                            <span className="font-serif font-bold text-xs text-sumi truncate">
+                              {item.name}
+                            </span>
+                          </div>
+
+                          <p className="text-[10px] text-sumi-muted truncate flex items-center gap-1">
+                            <MapPin className="w-2.5 h-2.5 text-shuiro shrink-0" />
+                            <span>{item.address || '住所未設定'}</span>
+                          </p>
+
+                          {item.visitDates.length > 0 && (
+                            <p className="text-[9px] text-amber-900 font-medium truncate">
+                              過去の拝受日: {item.visitDates.slice(0, 2).join(' / ')}
+                              {item.visitDates.length > 2 ? ` ほか${item.visitDates.length - 2}件` : ''}
+                            </p>
+                          )}
+                        </div>
+
+                        <span
+                          className={`px-2 py-1 rounded-full text-[10px] font-serif font-bold shrink-0 whitespace-nowrap ${
+                            isPicked
+                              ? 'bg-shuiro text-washi'
+                              : 'bg-sumi text-kin'
+                          }`}
+                        >
+                          {isPicked ? '✓ 紐づけ中' : item.isVisited ? '2枚目追加' : 'これを選ぶ'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedPastSpot && (
+                  <div className="rounded-xl bg-washi border border-shuiro/40 px-2.5 py-1.5 text-[10px] text-sumi flex items-center gap-1.5">
+                    <Check className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                    <span>
+                      既存の「<strong>{selectedPastSpot.name}</strong>」に紐づけて登録します（住所・ピン位置もそのまま保持）
+                    </span>
+                  </div>
+                )}
+
+                {isSameDateAlreadyRegistered && (
+                  <div className="rounded-xl bg-shuiro/10 border border-shuiro/50 px-2.5 py-1.5 text-[10px] text-shuiro font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      同じ日付（{formattedTargetDate}）の御朱印がすでに登録済みです。別種類の御朱印（限定等）ならそのまま登録できます。
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* ★複数候補（同名神社・お寺の全国住所リスト・現在地から近い順）表示ボックス */}
             {spotName.trim().length >= 2 && (
@@ -919,6 +1142,52 @@ export default function PastGoshuinModal({
               </div>
             </div>
           </div>
+
+          {/* 重複確認インラインパネル（登録済みの完全一致社寺があるのに未選択のまま登録ボタンを押したとき表示） */}
+          {duplicateConfirmTarget && (
+            <div className="rounded-2xl border-2 border-shuiro bg-shuiro-light/95 p-3.5 space-y-2.5 shadow-md animate-slide-up">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-shuiro shrink-0 mt-0.5" />
+                <div className="space-y-1 text-[11px] text-sumi">
+                  <p className="font-serif font-black text-xs text-shuiro">
+                    同じ名前の社寺がすでに登録されています
+                  </p>
+                  <p className="leading-relaxed">
+                    登録済み: <strong>{duplicateConfirmTarget.name}</strong>
+                    {duplicateConfirmTarget.address ? `（${duplicateConfirmTarget.address}）` : ''}
+                    {duplicateConfirmTarget.visitDates?.length > 0
+                      ? ` / 過去参拝: ${duplicateConfirmTarget.visitDates[0]}`
+                      : ''}
+                  </p>
+                  <p className="text-[10px] text-sumi-muted">
+                    間違い登録を防ぐため、どちらとして登録するか選んでください。
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-1.5">
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => executeSaveRecord({ forcedPastSpot: duplicateConfirmTarget })}
+                  className="w-full py-2.5 px-3 rounded-xl bg-shuiro text-washi font-serif font-bold text-xs flex items-center justify-center gap-1.5 shadow active:scale-95 transition"
+                >
+                  <Check className="w-3.5 h-3.5 text-kin" />
+                  <span>
+                    既存の「{duplicateConfirmTarget.name}」に
+                    {duplicateConfirmTarget.isVisited ? '2枚目以降として追加' : '参拝済として登録'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => executeSaveRecord({ allowNewSeparateSpot: true })}
+                  className="w-full py-2 px-3 rounded-xl bg-washi border border-sumi/30 text-sumi font-serif font-bold text-[11px] active:scale-95 transition"
+                >
+                  別の場所にある同名社寺として新規登録する
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* 登録ボタン */}
           <button

@@ -382,6 +382,11 @@ function AppContent({ activeTab, setActiveTab }) {
     return set.size;
   }, [visitRecords]);
 
+  const unvisitedFavCount = React.useMemo(
+    () => mySpots.filter((s) => !s.isVisited && s.isFavorite).length,
+    [mySpots]
+  );
+
   // 既存データの住所⇔座標のズレを国土地理院APIで自動修復する共通関数
   const runCoordinateRepair = useCallback(async ({ forceAll = false, notifyIfNone = false } = {}) => {
     setIsRepairingCoords(true);
@@ -647,7 +652,7 @@ function AppContent({ activeTab, setActiveTab }) {
                 <p className="text-[9px] text-washi/75 flex items-center gap-1 truncate leading-tight">
                   <MapPin className="w-2.5 h-2.5 text-shuiro shrink-0" />
                   <span className="truncate">
-                    参拝済 {visitedPlaceCount}社寺 ・ お気に入り {(favoriteRecords || []).length}件
+                    参拝済 {visitedPlaceCount}社寺 ・ 未参拝★ {unvisitedFavCount}件
                   </span>
                 </p>
               </div>
@@ -713,6 +718,7 @@ function AppContent({ activeTab, setActiveTab }) {
             <AiConciergeView
               userLocation={userLocation}
               spots={mySpots}
+              allVisits={visitRecords || []}
               favorites={favoriteRecords || []}
               visitMap={visitMap}
               onSelectSpotOnMap={handleSelectSpot}
@@ -1015,6 +1021,8 @@ function AppContent({ activeTab, setActiveTab }) {
           }}
           defaultBookId={pastModalDefaultBookId}
           allSpots={mySpots}
+          allVisits={visitRecords || []}
+          favorites={favoriteRecords || []}
           books={goshuinBooks || []}
           userLocation={userLocation}
           onRegistered={() => setActiveTab('album')}

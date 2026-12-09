@@ -269,8 +269,162 @@ export function suggestGroupNameForSpot(name = '') {
 /**
  * 社寺名の正規化キー（表記ゆれ吸収用）
  */
-function normalizeSpotName(name = '') {
-  return String(name).replace(/（.*?）|\(.*?\)|\s+/g, '').trim();
+export function normalizeSpotName(name = '') {
+  return String(name)
+    .replace(/（.*?）|\(.*?\)|[\s\u3000]+/g, '')
+    .trim();
+}
+
+/**
+ * 入力された社寺名に対して、過去にすでに登録済み（参拝済・お気に入り）の同名・類似名社寺を検索する
+ * - 同じ名前の社寺を誤って別社寺として重複登録してしまうのを防ぐための候補抽出
+ */
+export function findRegisteredSimilarSpots(query = '', visits = [], favorites = []) {
+  const cleanQ = normalizeSpotName(query);
+  if (!cleanQ) return [];
+
+  const stripSuffix = (s) =>
+    s.replace(/(?:神社|神宮|大社|八幡宮|天満宮|稲荷社|宮|社|寺院|寺|院|堂)$/, '');
+  const qStem = stripSuffix(cleanQ);
+
+  // 1. 参拝済レコードを placeId 単位で集約
+  const placeMap = new Map();
+  for (const rec of visits || []) {
+    if (!rec || !rec.visited) continue;
+    const pid = getPlaceId(rec);
+    if (!pid) continue;
+    const existing = placeMap.get(pid);
+    if (!existing) {
+      placeMap.set(pid, {
+        id: pid,
+        placeId: pid,
+        name: rec.name || '名称未設定',
+        type: rec.type || 'shrine',
+        denomination: rec.denomination || '',
+        address: rec.address || '',
+        prefecture: extractPrefectureFromSpot(rec),
+        lat: toFiniteCoord(rec.lat),
+        lng: toFiniteCoord(rec.lng),
+        isVisited: true,
+        visitCount: 1,
+        visitDates: rec.visitedDate ? [rec.visitedDate] : [],
+        thumbnail: rec.photoDataUrl || null,
+        isFavorite: false,
+        favoriteSpotId: '',
+        groupName: rec.groupName || '',
+        sampleGoshuin: rec.sampleGoshuin || []
+      });
+    } else {
+      existing.visitCount += 1;
+      if (rec.visitedDate && !existing.visitDates.includes(rec.visitedDate)) {
+        existing.visitDates.push(rec.visitedDate);
+      }
+      if (!existing.thumbnail && rec.photoDataUrl) {
+        existing.thumbnail = rec.photoDataUrl;
+      }
+      if ((!existing.address || (rec.address || '').length > existing.address.length) && rec.address) {
+        existing.address = rec.address;
+        existing.prefecture = extractPrefectureFromSpot(rec);
+      }
+      if (existing.lat === undefined && toFiniteCoord(rec.lat) !== undefined) {
+        existing.lat = toFiniteCoord(rec.lat);
+        existing.lng = toFiniteCoord(rec.lng);
+      }
+      if (!existing.groupName && rec.groupName) {
+        existing.groupName = rec.groupName;
+      }
+    }
+  }
+
+  // 2. お気に入りレコードを統合
+  for (const fav of favorites || []) {
+    if (!fav || !fav.spotId) continue;
+    let existing = placeMap.get(fav.spotId);
+    if (!existing) {
+      const fNorm = normalizeSpotName(fav.name);
+      const fLat = toFiniteCoord(fav.lat);
+      const fLng = toFiniteCoord(fav.lng);
+      for (const item of placeMap.values()) {
+        if (normalizeSpotName(item.name) !== fNorm) continue;
+        if (
+          item.lat !== undefined &&
+          item.lng !== undefined &&
+          fLat !== undefined &&
+          fLng !== undefined &&
+          haversineKm(item.lat, item.lng, fLat, fLng) <= 0.6
+        ) {
+          existing = item;
+          break;
+        }
+      }
+    }
+
+    if (existing) {
+      existing.isFavorite = true;
+      existing.favoriteSpotId = fav.spotId;
+    } else {
+      placeMap.set(fav.spotId, {
+        id: fav.spotId,
+        placeId: fav.spotId,
+        name: fav.name || '名称未設定',
+        type: fav.type || 'shrine',
+        denomination: fav.denomination || '',
+        address: fav.address || fav.prefecture || '',
+        prefecture: fav.prefecture || extractPrefectureFromSpot(fav),
+        lat: toFiniteCoord(fav.lat),
+        lng: toFiniteCoord(fav.lng),
+        isVisited: false,
+        visitCount: 0,
+        visitDates: [],
+        thumbnail: null,
+        isFavorite: true,
+        favoriteSpotId: fav.spotId,
+        groupName: '',
+        sampleGoshuin: fav.sampleGoshuin || []
+      });
+    }
+  }
+
+  // 3. クエリとの一致度スコアリング
+  const matched = [];
+  for (const item of placeMap.values()) {
+    const norm = normalizeSpotName(item.name);
+    if (!norm) continue;
+    const itemStem = stripSuffix(norm);
+
+    let priority = -1;
+    let isExactMatch = false;
+
+    if (norm === cleanQ) {
+      priority = 0;
+      isExactMatch = true;
+    } else if (cleanQ.length >= 2 && (norm.startsWith(cleanQ) || cleanQ.startsWith(norm))) {
+      priority = 1;
+    } else if (cleanQ.length >= 2 && (norm.includes(cleanQ) || (norm.length >= 2 && cleanQ.includes(norm)))) {
+      priority = 2;
+    } else if (qStem.length >= 2 && itemStem.length >= 2 && (itemStem === qStem || itemStem.includes(qStem))) {
+      priority = 3;
+    } else if (cleanQ.length === 1 && norm.startsWith(cleanQ)) {
+      priority = 4;
+    }
+
+    if (priority >= 0) {
+      matched.push({
+        ...item,
+        priority,
+        isExactMatch
+      });
+    }
+  }
+
+  matched.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.isVisited !== b.isVisited) return a.isVisited ? -1 : 1;
+    if (a.visitCount !== b.visitCount) return b.visitCount - a.visitCount;
+    return a.name.localeCompare(b.name, 'ja');
+  });
+
+  return matched.slice(0, 8);
 }
 
 /**
