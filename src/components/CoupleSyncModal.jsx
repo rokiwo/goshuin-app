@@ -76,7 +76,13 @@ export default function CoupleSyncModal({ isOpen, onClose, onSyncSuccess }) {
 
   const handleDisconnect = () => {
     setSavedCouplePasscode('');
+    localStorage.removeItem('goshuin_couple_last_sync');
+    localStorage.removeItem('goshuin_pending_deleted_favs');
+    localStorage.removeItem('goshuin_pending_deleted_visits');
+    localStorage.removeItem('goshuin_pending_deleted_books');
     setPasscodeInput('');
+    setLastSync('');
+    setErrorMsg('');
     setSuccessMsg('');
     if (onSyncSuccess) onSyncSuccess({ ok: true, disconnected: true });
   };

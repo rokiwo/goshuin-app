@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { MapPin, Award, ChevronRight, Sparkles, Filter } from 'lucide-react';
-import { extractPrefectureFromSpot } from '../db/database.js';
+import { extractPrefectureFromSpot, ALL_PREFECTURES } from '../db/database.js';
 
 // 13列×11行の和モダン日本列島タイル配置（47都道府県・重複漏れなし・スマホでも全県タップ可能）
 export const JAPAN_PREFECTURE_TILES = [
@@ -129,7 +129,9 @@ export default function JapanConquestMap({
     }
     for (const rec of records) {
       if (!rec) continue;
-      const pref = rec.prefecture || extractPrefectureFromSpot(rec);
+      const validRawPref =
+        rec.prefecture && ALL_PREFECTURES.includes(rec.prefecture) ? rec.prefecture : '';
+      const pref = validRawPref || extractPrefectureFromSpot(rec);
       if (pref && map[pref]) {
         map[pref].push(rec);
       }
@@ -154,6 +156,17 @@ export default function JapanConquestMap({
   }, [records]);
 
   const [selectedPref, setSelectedPref] = useState(topPref);
+  const userPickedPrefRef = useRef(false);
+
+  // 非同期読込完了時や実物御朱印帳の切替時に、0件の古い県のまま固まらず獲得最多県へ自動追従
+  useEffect(() => {
+    const currentCount = prefMap[selectedPref]?.length || 0;
+    const topCount = prefMap[topPref]?.length || 0;
+    if ((!userPickedPrefRef.current || currentCount === 0) && topCount > 0 && selectedPref !== topPref) {
+      setSelectedPref(topPref);
+    }
+  }, [prefMap, topPref, selectedPref]);
+
   const activePref = prefMap[selectedPref] ? selectedPref : topPref;
   const activeRecords = prefMap[activePref] || [];
   const conquestPercent = Math.round((conqueredCount / 47) * 100);
@@ -240,7 +253,10 @@ export default function JapanConquestMap({
               <button
                 key={tile.pref}
                 type="button"
-                onClick={() => setSelectedPref(tile.pref)}
+                onClick={() => {
+                  userPickedPrefRef.current = true;
+                  setSelectedPref(tile.pref);
+                }}
                 style={{
                   gridColumn: tile.colSpan
                     ? `${tile.col} / span ${tile.colSpan}`

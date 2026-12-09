@@ -13,7 +13,8 @@ import {
   RotateCw,
   BookOpen,
   Layers,
-  ChevronLeft
+  ChevronLeft,
+  Trash2
 } from 'lucide-react';
 import {
   db,
@@ -22,7 +23,9 @@ import {
   rotateBase64Image90,
   createAdditionalEntryId,
   suggestGroupNameForSpot,
-  getAllCustomGroupNames
+  getAllCustomGroupNames,
+  formatLocalDateIso,
+  toFiniteCoord
 } from '../db/database.js';
 import {
   extractPastGoshuinFromPhoto,
@@ -44,19 +47,18 @@ export default function PastGoshuinModal({
   onClose,
   allSpots,
   books = [],
+  defaultBookId = '',
   userLocation,
   onRegistered,
   onOpenAiSettings
 }) {
-  const todayIso = new Date().toISOString().slice(0, 10);
-
   const [photoDataUrl, setPhotoDataUrl] = useState(null);
   const [spotName, setSpotName] = useState('');
   const [spotType, setSpotType] = useState('shrine'); // 'shrine' | 'temple'
-  const [visitedDateIso, setVisitedDateIso] = useState(todayIso);
+  const [visitedDateIso, setVisitedDateIso] = useState(() => formatLocalDateIso());
   const [addressText, setAddressText] = useState('');
   const [memoText, setMemoText] = useState('');
-  const [selectedBookId, setSelectedBookId] = useState(books[0]?.id || '');
+  const [selectedBookId, setSelectedBookId] = useState('');
   const [groupNameText, setGroupNameText] = useState('');
   const [existingGroupNames, setExistingGroupNames] = useState([]);
 
@@ -72,20 +74,54 @@ export default function PastGoshuinModal({
   const [errorMsg, setErrorMsg] = useState('');
 
   const fileInputRef = useRef(null);
+  const wasOpenRef = useRef(false);
+  const memoAutoFilledRef = useRef(false);
+  const allSpotsRef = useRef(allSpots);
+  const userLocationRef = useRef(userLocation);
 
-  // モーダルオープン時に既存のグループ名一覧をDBから収集
   useEffect(() => {
-    if (isOpen) {
+    allSpotsRef.current = allSpots;
+  }, [allSpots]);
+
+  useEffect(() => {
+    userLocationRef.current = userLocation;
+  }, [userLocation]);
+
+  // モーダルオープン時にフォームを初期化し、既存のグループ名一覧をDBから収集
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setPhotoDataUrl(null);
+      setSpotName('');
+      setSpotType('shrine');
+      setVisitedDateIso(formatLocalDateIso());
+      setAddressText('');
+      setMemoText('');
+      memoAutoFilledRef.current = false;
+      setGroupNameText('');
+      setAreaFilter('');
+      setCandidates([]);
+      setSelectedCandidate(null);
+      setErrorMsg('');
+
+      const initialBook =
+        defaultBookId && books.some((b) => b.id === defaultBookId)
+          ? defaultBookId
+          : books[0]?.id || '';
+      setSelectedBookId(initialBook);
+
       db.visits.toArray().then((recs) => {
         setExistingGroupNames(getAllCustomGroupNames(recs));
       }).catch(() => {});
+    } else if (!isOpen && wasOpenRef.current) {
+      wasOpenRef.current = false;
     }
-  }, [isOpen]);
+  }, [isOpen, defaultBookId, books]);
 
-  // booksが渡された際の初期選択追従
+  // 選択中の御朱印帳が削除された場合のみ未分類へ戻す（ユーザーが「未分類」を選んだ場合は上書きしない）
   useEffect(() => {
-    if (!selectedBookId && books.length > 0) {
-      setSelectedBookId(books[0].id);
+    if (selectedBookId && !books.some((b) => b.id === selectedBookId)) {
+      setSelectedBookId('');
     }
   }, [books, selectedBookId]);
 
@@ -110,8 +146,8 @@ export default function PastGoshuinModal({
         const list = await searchShrineCandidatesByName(
           cleanName,
           areaFilter.trim(),
-          allSpots,
-          userLocation
+          allSpotsRef.current,
+          userLocationRef.current
         );
         if (!cancelled) {
           setCandidates(list);
@@ -131,7 +167,7 @@ export default function PastGoshuinModal({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [spotName, areaFilter, isOpen, allSpots, userLocation]);
+  }, [spotName, areaFilter, isOpen]);
 
   if (!isOpen) return null;
 
@@ -188,6 +224,7 @@ export default function PastGoshuinModal({
       if (result.spotName) {
         setSpotName(result.spotName);
         setSelectedCandidate(null);
+        setAreaFilter('');
       }
       if (result.spotType === 'shrine' || result.spotType === 'temple') {
         setSpotType(result.spotType);
@@ -196,7 +233,10 @@ export default function PastGoshuinModal({
         setVisitedDateIso(result.visitedDateISO);
       }
       if (result.estimatedAddress) setAddressText(result.estimatedAddress);
-      if (result.memoSummary && !memoText) setMemoText(result.memoSummary);
+      if (result.memoSummary && (!memoText.trim() || memoAutoFilledRef.current)) {
+        setMemoText(result.memoSummary);
+        memoAutoFilledRef.current = true;
+      }
     } catch (err) {
       if (err.message === 'API_KEY_MISSING') {
         onOpenAiSettings();
@@ -268,6 +308,7 @@ export default function PastGoshuinModal({
         if (matchedExisting) {
           targetSpot = {
             ...matchedExisting,
+            type: spotType,
             address: addressText.trim() || matchedExisting.address
           };
         } else {
@@ -304,39 +345,50 @@ export default function PastGoshuinModal({
       // 2. 候補未選択の場合は、既存スポット一覧で名前＆住所が一致するものを探す
       if (!targetSpot) {
         const cleanAddr = addressText.trim();
-        const existingSpot = allSpots.find((s) => {
-          const sameName =
+        const sameNameSpots = allSpots.filter(
+          (s) =>
             s.name === cleanName ||
-            s.name.replace(/（.*?）|\(.*?\)/g, '') === cleanName;
-          if (!sameName) return false;
-          if (!cleanAddr) return true;
-          return (
-            (s.address || '').includes(cleanAddr) ||
-            cleanAddr.includes(s.address || '')
-          );
-        });
+            (s.name || '').replace(/（.*?）|\(.*?\)/g, '') === cleanName
+        );
+        let existingSpot = null;
+        if (cleanAddr) {
+          existingSpot =
+            sameNameSpots.find((s) => {
+              const sAddr = (s.address || '').trim();
+              if (!sAddr) return false;
+              return sAddr.includes(cleanAddr) || cleanAddr.includes(sAddr);
+            }) || null;
+        } else if (sameNameSpots.length === 1) {
+          existingSpot = sameNameSpots[0];
+        }
         if (existingSpot) {
-          targetSpot = existingSpot;
+          targetSpot = {
+            ...existingSpot,
+            type: spotType,
+            address: cleanAddr || existingSpot.address
+          };
         }
       }
 
       // 3. まだtargetSpotが決まっていない場合は、無料ジオコーディング（Nominatim）で座標と住所を取得
       if (!targetSpot) {
-        let lat = 34.6494;
-        let lng = 134.9961;
+        let lat = undefined;
+        let lng = undefined;
         let resolvedAddr = addressText.trim() || '日本';
 
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 6000);
         try {
           const queryStr = `${cleanName} ${addressText.trim()}`.trim();
           const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=jp&q=${encodeURIComponent(
             queryStr
           )}&limit=1&accept-language=ja`;
-          const nomRes = await fetch(nomUrl);
+          const nomRes = await fetch(nomUrl, { signal: controller.signal });
           if (nomRes.ok) {
             const nomData = await nomRes.json();
             if (Array.isArray(nomData) && nomData.length > 0) {
-              lat = parseFloat(nomData[0].lat);
-              lng = parseFloat(nomData[0].lon);
+              lat = toFiniteCoord(nomData[0].lat);
+              lng = toFiniteCoord(nomData[0].lon);
               if (!addressText.trim() && nomData[0].display_name) {
                 resolvedAddr = nomData[0].display_name
                   .split(',')
@@ -348,7 +400,9 @@ export default function PastGoshuinModal({
             }
           }
         } catch {
-          // 座標取得失敗時はデフォルト座標を設定
+          // 座標取得失敗時は誤った場所（明石等）にピンが刺さらないよう座標未設定のまま保存
+        } finally {
+          clearTimeout(timeoutId);
         }
 
         targetSpot = {
@@ -501,24 +555,34 @@ export default function PastGoshuinModal({
                   />
                 </div>
                 <div className="space-y-2">
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       disabled={isCompressing}
                       onClick={handleRotatePhoto}
-                      className="py-2 px-2.5 rounded-xl bg-washi border border-kin text-sumi font-serif font-bold text-[11px] flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition"
+                      className="flex-1 py-2 px-2 rounded-xl bg-washi border border-kin text-sumi font-serif font-bold text-[11px] flex items-center justify-center gap-1 shadow-sm active:scale-95 transition"
                     >
-                      <RotateCw className="w-3.5 h-3.5 text-shuiro" />
-                      90°回転（見開き横向き）
+                      <RotateCw className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                      <span>90°回転</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="py-2 px-2.5 rounded-xl bg-sumi text-washi text-[11px] font-bold flex items-center justify-center gap-1 active:scale-95 transition"
+                      className="flex-1 py-2 px-2 rounded-xl bg-sumi text-washi text-[11px] font-bold flex items-center justify-center gap-1 active:scale-95 transition"
                     >
-                      <Camera className="w-3.5 h-3.5 text-kin" />
-                      写真を変更する
+                      <Camera className="w-3.5 h-3.5 text-kin shrink-0" />
+                      <span>変更</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPhotoDataUrl(null)}
+                      className="py-2 px-2.5 rounded-xl bg-washi border border-shuiro/40 text-shuiro text-[11px] font-bold flex items-center justify-center gap-1 active:scale-95 transition shrink-0"
+                      title="選択した写真を解除"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>解除</span>
                     </button>
                   </div>
 
@@ -764,7 +828,10 @@ export default function PastGoshuinModal({
             <input
               type="text"
               value={memoText}
-              onChange={(e) => setMemoText(e.target.value)}
+              onChange={(e) => {
+                setMemoText(e.target.value);
+                memoAutoFilledRef.current = false;
+              }}
               placeholder="例：家族旅行で参拝。限定の切り絵御朱印を拝受"
               className="w-full rounded-xl border border-washi-border bg-washi px-3.5 py-2 text-xs text-sumi focus:outline-none focus:border-kin"
             />

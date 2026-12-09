@@ -145,7 +145,13 @@ const userLocationIcon = L.divIcon({
 function MapController({ targetCoord, boundsTarget, onMapMoved, onMapMovestart, onMapBlankClick }) {
   const map = useMap();
   useEffect(() => {
-    if (targetCoord && typeof targetCoord.lat === 'number' && typeof targetCoord.lng === 'number') {
+    if (
+      targetCoord &&
+      typeof targetCoord.lat === 'number' &&
+      typeof targetCoord.lng === 'number' &&
+      Number.isFinite(targetCoord.lat) &&
+      Number.isFinite(targetCoord.lng)
+    ) {
       map.flyTo([targetCoord.lat, targetCoord.lng], targetCoord.zoom || map.getZoom(), {
         duration: 0.8
       });
@@ -266,7 +272,16 @@ export default function MapView({
     else setTileStyleKey('google_road');
   };
 
-  // キーワード＆住所コピペ時のリアルタイム全国社寺検索（ローカル即時＋無料公開API逐次反映）
+  const spotsRef = useRef(spots);
+  spotsRef.current = spots;
+  const userLocationRef = useRef(userLocation);
+  userLocationRef.current = userLocation;
+  const mapCenterRef = useRef(mapCenter);
+  mapCenterRef.current = mapCenter;
+  const searchCenterRef = useRef(searchCenter);
+  searchCenterRef.current = searchCenter;
+
+  // キーワード＆住所コピペ時のリアルタイム全国社寺検索（searchQuery変化時のみ発火し、お気に入り操作やGPS更新で勝手に再オープンしない）
   useEffect(() => {
     const q = searchQuery.trim();
     setSearchPrefFilter('');
@@ -285,13 +300,14 @@ export default function MapView({
     const timer = setTimeout(
       async () => {
         try {
-          const distanceOrigin = userLocation?.isFallback
-            ? mapCenter || searchCenter || userLocation
-            : userLocation;
+          const curUser = userLocationRef.current;
+          const distanceOrigin = curUser?.isFallback
+            ? mapCenterRef.current || searchCenterRef.current || curUser
+            : curUser;
           const list = await searchShrineCandidatesByName(
             q,
             '',
-            spots,
+            spotsRef.current,
             distanceOrigin,
             {
               signal: controller.signal,
@@ -323,7 +339,7 @@ export default function MapView({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [searchQuery, spots, userLocation]);
+  }, [searchQuery]);
 
   // 検索結果から神社をタップしてGoogleマップ上でジャンプ＆詳細を開く
   const handlePickSearchResult = (cand) => {
@@ -369,10 +385,12 @@ export default function MapView({
       prefecture: cand.prefecture || extractPrefectureFromSpot(cand)
     };
     const wasFav = Boolean(favoriteMap[cand.id]);
-    setPinnedSearchSpots((prev) => {
-      if (prev.some((p) => p.id === spotObj.id)) return prev;
-      return [spotObj, ...prev];
-    });
+    if (!wasFav) {
+      setPinnedSearchSpots((prev) => {
+        if (prev.some((p) => p.id === spotObj.id)) return prev;
+        return [spotObj, ...prev];
+      });
+    }
     await toggleFavoriteSpot(spotObj);
     emitToast(
       wasFav
@@ -457,11 +475,20 @@ export default function MapView({
     [allMapSpots, favoriteMap, resolveSpotPrefecture]
   );
 
+  const favoriteSpotsVisible = React.useMemo(
+    () =>
+      favUnvisitedOnly
+        ? favoriteSpotsAll.filter((s) => !visitMap[s.id]?.visited)
+        : favoriteSpotsAll,
+    [favoriteSpotsAll, favUnvisitedOnly, visitMap]
+  );
+
   const favoriteCountOnMap = favoriteSpotsAll.length;
+  const favoriteVisibleCount = favoriteSpotsVisible.length;
 
   const favoritePrefGroups = React.useMemo(
-    () => groupFavoritesByPrefecture(favoriteSpotsAll),
-    [favoriteSpotsAll]
+    () => groupFavoritesByPrefecture(favoriteSpotsVisible),
+    [favoriteSpotsVisible]
   );
 
   // お気に入り表示中のデフォルト都道府県（現在地/地図中心の県があれば優先、なければ最初の県）
@@ -566,7 +593,7 @@ export default function MapView({
     );
     if (coords.length === 0) return;
 
-    const sig = `${activeFavPref}:${favFitTrigger}:${manualFavFitCount}`;
+    const sig = `${activeFavPref}:${favUnvisitedOnly}:${favFitTrigger}:${manualFavFitCount}`;
     if (lastFavFitSigRef.current === sig) return;
     lastFavFitSigRef.current = sig;
 
@@ -574,7 +601,7 @@ export default function MapView({
       key: `${sig}:${Date.now()}`,
       coords: coords.map((s) => ({ lat: s.lat, lng: s.lng }))
     });
-  }, [filterType, activeFavPref, favFitTrigger, manualFavFitCount, filteredSpots]);
+  }, [filterType, activeFavPref, favUnvisitedOnly, favFitTrigger, manualFavFitCount, filteredSpots]);
 
   const activeCircleCenter = searchCenter || userLocation;
 
@@ -862,7 +889,7 @@ export default function MapView({
                         : 'bg-sumi-light text-washi border border-white/15 hover:bg-white/20'
                     }`}
                   >
-                    全国({favoriteCountOnMap})
+                    全国({favoriteVisibleCount})
                   </button>
                 )}
               </>
@@ -1116,23 +1143,32 @@ export default function MapView({
             <Marker position={[userLocation.lat, userLocation.lng]} icon={userLocationIcon} />
 
             {/* 各寺社のカスタムピン */}
-            {filteredSpots.map((spot) => {
-              const visitRecord = visitMap[spot.id];
-              const isSelected = selectedSpot?.id === spot.id;
-              const isFavorite = Boolean(favoriteMap[spot.id]);
-              return (
-                <Marker
-                  key={spot.id}
-                  position={[spot.lat, spot.lng]}
-                  icon={createCustomSpotIcon(spot, visitRecord, isSelected, isFavorite)}
-                  eventHandlers={{
-                    click: () => {
-                      onSelectSpot(spot);
-                    }
-                  }}
-                />
-              );
-            })}
+            {filteredSpots
+              .filter(
+                (spot) =>
+                  typeof spot.lat === 'number' &&
+                  typeof spot.lng === 'number' &&
+                  Number.isFinite(spot.lat) &&
+                  Number.isFinite(spot.lng)
+              )
+              .map((spot) => {
+                const visitRecord = visitMap[spot.id];
+                const isSelected = selectedSpot?.id === spot.id;
+                const isFavorite = Boolean(favoriteMap[spot.id]);
+                return (
+                  <Marker
+                    key={spot.id}
+                    position={[spot.lat, spot.lng]}
+                    zIndexOffset={isSelected ? 500 : isFavorite ? 200 : 0}
+                    icon={createCustomSpotIcon(spot, visitRecord, isSelected, isFavorite)}
+                    eventHandlers={{
+                      click: () => {
+                        onSelectSpot(spot);
+                      }
+                    }}
+                  />
+                );
+              })}
           </MapContainer>
       </div>
 

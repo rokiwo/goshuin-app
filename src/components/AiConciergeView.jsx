@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Sparkles,
   Footprints,
@@ -27,7 +27,8 @@ import { emitToast } from '../utils/toast.js';
 import {
   generateAiPilgrimageRoute,
   generateFavoritePrefectureRoute,
-  getGeminiApiKey
+  getGeminiApiKey,
+  getGeminiModel
 } from '../services/geminiService.js';
 import {
   db,
@@ -35,7 +36,8 @@ import {
   extractPrefectureFromSpot,
   groupFavoritesByPrefecture,
   saveFavoriteSpot,
-  removeFavoriteSpot
+  removeFavoriteSpot,
+  toFiniteCoord
 } from '../db/database.js';
 import { searchShrineCandidatesByName } from '../services/shrineSearchService.js';
 import { useLiveQuery } from 'dexie-react-hooks';
@@ -88,10 +90,26 @@ export default function AiConciergeView({
 
   // 現在選択されている都道府県
   const [selectedPrefecture, setSelectedPrefecture] = useState('');
+  const pendingPrefSelectionRef = useRef('');
 
   // 初回またはお気に入り変化時に、お気に入りがある最初の都道府県を自動選択
+  // （新しく追加した県がDexieから届くまでの間に前の県へ戻らないようpendingPrefSelectionRefで保護）
   useEffect(() => {
     if (prefectureGroups.length > 0) {
+      if (
+        pendingPrefSelectionRef.current &&
+        prefectureGroups.some((g) => g.prefecture === pendingPrefSelectionRef.current)
+      ) {
+        setSelectedPrefecture(pendingPrefSelectionRef.current);
+        pendingPrefSelectionRef.current = '';
+        return;
+      }
+      if (
+        pendingPrefSelectionRef.current &&
+        selectedPrefecture === pendingPrefSelectionRef.current
+      ) {
+        return;
+      }
       const exists = prefectureGroups.some((g) => g.prefecture === selectedPrefecture);
       if (!exists) {
         setSelectedPrefecture(prefectureGroups[0].prefecture);
@@ -112,6 +130,8 @@ export default function AiConciergeView({
   const [onlyUnvisitedFavs, setOnlyUnvisitedFavs] = useState(false);
   const [editingFavMemoId, setEditingFavMemoId] = useState(null);
   const [editingFavMemoText, setEditingFavMemoText] = useState('');
+  const prevPrefForCheckRef = useRef('');
+  const prevFavIdsRef = useRef(new Set());
 
   const visiblePrefFavorites = useMemo(
     () =>
@@ -121,18 +141,45 @@ export default function AiConciergeView({
     [currentPrefFavorites, onlyUnvisitedFavs, visitMap]
   );
 
+  // 表示中のリストとチェック状態の積集合（未参拝フィルタON時でもボタン件数・ルート対象を完全一致させる）
+  const effectiveCheckedFavorites = useMemo(
+    () => visiblePrefFavorites.filter((f) => checkedSpotIds.has(f.spotId)),
+    [visiblePrefFavorites, checkedSpotIds]
+  );
+
   const handleSaveInlineFavMemo = async (fav) => {
     await saveFavoriteSpot(
       { ...fav, id: fav.spotId },
       { memo: editingFavMemoText.trim() }
     );
     setEditingFavMemoId(null);
-    emitToast('行く前メモを保存しました（共有中）');
+    emitToast(
+      isCoupleConnected ? '行く前メモを保存しました（共有中）' : '行く前メモを保存しました'
+    );
   };
 
+  // 県切替時は全選択、同一県内での追加・削除時は既存の手動チェック外しを維持しつつ差分のみ反映
   useEffect(() => {
-    setCheckedSpotIds(new Set(currentPrefFavorites.map((f) => f.spotId)));
-  }, [selectedPrefecture, currentPrefFavorites.length]);
+    const currentIds = new Set(currentPrefFavorites.map((f) => f.spotId));
+    if (prevPrefForCheckRef.current !== selectedPrefecture) {
+      prevPrefForCheckRef.current = selectedPrefecture;
+      prevFavIdsRef.current = currentIds;
+      setCheckedSpotIds(new Set(currentIds));
+      return;
+    }
+
+    const prevIds = prevFavIdsRef.current;
+    prevFavIdsRef.current = currentIds;
+    setCheckedSpotIds((prev) => {
+      const next = new Set();
+      for (const id of currentIds) {
+        if (prev.has(id) || !prevIds.has(id)) {
+          next.add(id);
+        }
+      }
+      return next;
+    });
+  }, [selectedPrefecture, currentPrefFavorites]);
 
   const toggleCheckSpot = (spotId) => {
     setCheckedSpotIds((prev) => {
@@ -152,6 +199,15 @@ export default function AiConciergeView({
   const [quickCandidates, setQuickCandidates] = useState([]);
   const [isQuickSearching, setIsQuickSearching] = useState(false);
 
+  const spotsRef = useRef(spots);
+  const userLocationRef = useRef(userLocation);
+  useEffect(() => {
+    spotsRef.current = spots;
+  }, [spots]);
+  useEffect(() => {
+    userLocationRef.current = userLocation;
+  }, [userLocation]);
+
   useEffect(() => {
     const q = quickQuery.trim();
     if (q.length < 2) {
@@ -168,8 +224,8 @@ export default function AiConciergeView({
         const list = await searchShrineCandidatesByName(
           q,
           quickAreaFilter.trim(),
-          spots,
-          userLocation
+          spotsRef.current,
+          userLocationRef.current
         );
         if (!cancelled) {
           setQuickCandidates(list);
@@ -189,16 +245,18 @@ export default function AiConciergeView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [quickQuery, quickAreaFilter, spots, userLocation]);
+  }, [quickQuery, quickAreaFilter]);
 
   const handleAddCandidateToFavorite = async (cand) => {
     const pref = cand.prefecture || extractPrefectureFromSpot(cand);
+    pendingPrefSelectionRef.current = pref;
+    setSelectedPrefecture(pref);
     await saveFavoriteSpot({
       ...cand,
       id: cand.id,
       prefecture: pref
     });
-    setSelectedPrefecture(pref);
+    emitToast(`「${cand.name}」を${pref}のお気に入りに追加しました`);
   };
 
   // ルート作成オプション
@@ -208,8 +266,10 @@ export default function AiConciergeView({
   const [durationHours, setDurationHours] = useState(3);
 
   const [isGenerating, setIsGenerating] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [favErrorMsg, setFavErrorMsg] = useState('');
+  const [nearbyErrorMsg, setNearbyErrorMsg] = useState('');
   const [currentRoute, setCurrentRoute] = useState(null);
+  const configuredModelId = getGeminiModel();
 
   // 過去に生成したAIルート履歴をIndexedDBから取得
   const savedRoutes = useLiveQuery(
@@ -218,17 +278,17 @@ export default function AiConciergeView({
     []
   );
 
-  // ★Gemini 4 Hydrogen で「選択した都道府県のお気に入り神社」を最適な順番で回るルートを生成
+  // ★選択した都道府県のお気に入り神社を最適な順番で回るルートを生成
   const handleGenerateFavoriteRoute = async () => {
-    setErrorMsg('');
+    setFavErrorMsg('');
     if (!getGeminiApiKey()) {
       onOpenAiSettings();
       return;
     }
 
-    const targetList = currentPrefFavorites.filter((f) => checkedSpotIds.has(f.spotId));
+    const targetList = effectiveCheckedFavorites;
     if (targetList.length === 0) {
-      setErrorMsg('ルートに含めるお気に入り神社にチェックを入れてください。');
+      setFavErrorMsg('ルートに含めるお気に入り神社にチェックを入れてください。');
       return;
     }
 
@@ -255,7 +315,7 @@ export default function AiConciergeView({
       if (err.message === 'API_KEY_MISSING') {
         onOpenAiSettings();
       } else {
-        setErrorMsg(err.message || 'Gemini 4 Hydrogen ルート生成中にエラーが発生しました。');
+        setFavErrorMsg(err.message || 'AIルート生成中にエラーが発生しました。');
       }
     } finally {
       setIsGenerating(false);
@@ -264,9 +324,14 @@ export default function AiConciergeView({
 
   // 現在地周辺のおすすめコース生成
   const handleGenerateNearbyCourse = async () => {
-    setErrorMsg('');
+    setNearbyErrorMsg('');
     if (!getGeminiApiKey()) {
       onOpenAiSettings();
+      return;
+    }
+
+    if (!spots || spots.length === 0) {
+      setNearbyErrorMsg('周辺の社寺データがまだありません。「探す」タブで周辺の社寺を読み込んでからお試しください。');
       return;
     }
 
@@ -284,38 +349,38 @@ export default function AiConciergeView({
 
       await db.aiRoutes.add({
         createdAt: new Date().toISOString(),
-        areaName: userLocation.isFallback ? '明石・神戸周辺' : '現在地周辺',
+        areaName: userLocation?.isFallback ? '明石・神戸周辺' : '現在地周辺',
         plan: routePlan
       });
     } catch (err) {
       if (err.message === 'API_KEY_MISSING') {
         onOpenAiSettings();
       } else {
-        setErrorMsg(err.message || 'AIコース生成中にエラーが発生しました。');
+        setNearbyErrorMsg(err.message || 'AIコース生成中にエラーが発生しました。');
       }
     } finally {
       setIsGenerating(false);
     }
   };
 
+  // ステップに対応するスポットを「ID完全一致優先 → 名称一致」の2段階で特定（同名別県誤爆を防止）
+  const findSpotForStep = (step) => {
+    const favById = favorites.find((f) => f.spotId === step.spotId);
+    if (favById) return { spot: { ...favById, id: favById.spotId }, key: favById.spotId };
+    const spotById = spots.find((s) => s.id === step.spotId);
+    if (spotById) return { spot: spotById, key: spotById.id };
+    const favByName = favorites.find((f) => f.name === step.spotName);
+    if (favByName) return { spot: { ...favByName, id: favByName.spotId }, key: favByName.spotId };
+    const spotByName = spots.find((s) => s.name === step.spotName);
+    if (spotByName) return { spot: spotByName, key: spotByName.id };
+    return { spot: null, key: null };
+  };
+
   // コース内のスポットをタップした際に地図上のピン＆ボトムシートへジャンプ
   const handleJumpToSpot = (step) => {
-    const favMatch = favorites.find(
-      (f) => f.spotId === step.spotId || f.name === step.spotName
-    );
-    if (favMatch) {
-      onSelectSpotOnMap({
-        ...favMatch,
-        id: favMatch.spotId
-      });
-      return;
-    }
-
-    const matched =
-      spots.find((s) => s.id === step.spotId) ||
-      spots.find((s) => s.name === step.spotName);
-    if (matched) {
-      onSelectSpotOnMap(matched);
+    const { spot } = findSpotForStep(step);
+    if (spot) {
+      onSelectSpotOnMap(spot);
     }
   };
 
@@ -325,15 +390,11 @@ export default function AiConciergeView({
   const buildGoogleMapsMultiStopUrl = (plan) => {
     if (!plan?.steps || plan.steps.length === 0) return '';
     const coordsOrNames = plan.steps.map((st) => {
-      const fav = favorites.find(
-        (f) => f.spotId === st.spotId || f.name === st.spotName
-      );
-      if (fav && typeof fav.lat === 'number' && typeof fav.lng === 'number') {
-        return `${fav.lat},${fav.lng}`;
-      }
-      const sp = spots.find((s) => s.id === st.spotId || s.name === st.spotName);
-      if (sp && typeof sp.lat === 'number' && typeof sp.lng === 'number') {
-        return `${sp.lat},${sp.lng}`;
+      const { spot } = findSpotForStep(st);
+      const lat = toFiniteCoord(spot?.lat);
+      const lng = toFiniteCoord(spot?.lng);
+      if (lat !== undefined && lng !== undefined) {
+        return `${lat},${lng}`;
       }
       return `${st.spotName} ${plan.prefecture || ''}`.trim();
     });
@@ -344,18 +405,25 @@ export default function AiConciergeView({
       )}`;
     }
 
-    const origin = encodeURIComponent(coordsOrNames[0]);
-    const destination = encodeURIComponent(coordsOrNames[coordsOrNames.length - 1]);
-    const waypoints = coordsOrNames
-      .slice(1, -1)
-      .map((w) => encodeURIComponent(w))
-      .join('|');
+    const planMode = plan.transportMode || transportMode;
     const travelmode =
-      transportMode === 'walk'
+      planMode === 'walk'
         ? 'walking'
-        : transportMode === 'car'
+        : planMode === 'car'
         ? 'driving'
         : 'transit';
+
+    const origin = encodeURIComponent(coordsOrNames[0]);
+    const destination = encodeURIComponent(coordsOrNames[coordsOrNames.length - 1]);
+    // Googleマップ仕様: transitはwaypoints非対応、またwaypoints上限は9件
+    const waypoints =
+      travelmode === 'transit'
+        ? ''
+        : coordsOrNames
+            .slice(1, -1)
+            .slice(0, 9)
+            .map((w) => encodeURIComponent(w))
+            .join('%7C');
 
     return `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}${
       waypoints ? `&waypoints=${waypoints}` : ''
@@ -503,11 +571,14 @@ export default function AiConciergeView({
 
                           <button
                             type="button"
-                            onClick={() =>
-                              isFav
-                                ? removeFavoriteSpot(cand.id)
-                                : handleAddCandidateToFavorite(cand)
-                            }
+                            onClick={async () => {
+                              if (isFav) {
+                                await removeFavoriteSpot(cand.id);
+                                emitToast(`「${cand.name}」をお気に入りから解除しました`);
+                              } else {
+                                await handleAddCandidateToFavorite(cand);
+                              }
+                            }}
                             className={`px-2.5 py-1 rounded-lg text-[10px] font-serif font-bold flex items-center gap-1 shrink-0 transition border ${
                               isFav
                                 ? 'bg-amber-400 text-sumi border-amber-600'
@@ -603,17 +674,23 @@ export default function AiConciergeView({
                       <button
                         type="button"
                         onClick={() => {
-                          if (checkedSpotIds.size === visiblePrefFavorites.length) {
-                            setCheckedSpotIds(new Set());
-                          } else {
-                            setCheckedSpotIds(
-                              new Set(visiblePrefFavorites.map((f) => f.spotId))
-                            );
-                          }
+                          const allVisibleChecked =
+                            visiblePrefFavorites.length > 0 &&
+                            effectiveCheckedFavorites.length === visiblePrefFavorites.length;
+                          setCheckedSpotIds((prev) => {
+                            const next = new Set(prev);
+                            if (allVisibleChecked) {
+                              visiblePrefFavorites.forEach((f) => next.delete(f.spotId));
+                            } else {
+                              visiblePrefFavorites.forEach((f) => next.add(f.spotId));
+                            }
+                            return next;
+                          });
                         }}
                         className="text-[10px] font-serif font-bold text-shuiro hover:underline whitespace-nowrap"
                       >
-                        {checkedSpotIds.size === visiblePrefFavorites.length
+                        {visiblePrefFavorites.length > 0 &&
+                        effectiveCheckedFavorites.length === visiblePrefFavorites.length
                           ? '全解除'
                           : '全選択'}
                       </button>
@@ -759,7 +836,13 @@ export default function AiConciergeView({
                                   value={editingFavMemoText}
                                   onChange={(e) => setEditingFavMemoText(e.target.value)}
                                   onKeyDown={(e) => {
-                                    if (e.key === 'Enter') handleSaveInlineFavMemo(fav);
+                                    if (
+                                      e.key === 'Enter' &&
+                                      !e.nativeEvent?.isComposing &&
+                                      e.keyCode !== 229
+                                    ) {
+                                      handleSaveInlineFavMemo(fav);
+                                    }
                                   }}
                                   placeholder="例: 受付9-16時 / 駐車場無料 / 切り絵御朱印"
                                   className="flex-1 min-w-0 w-0 rounded-lg border border-amber-400 bg-washi px-2 py-1 text-[11px] text-sumi focus:outline-none"
@@ -815,7 +898,7 @@ export default function AiConciergeView({
                 <div>
                   <div className="flex items-center gap-1.5">
                     <span className="px-2 py-0.2 rounded-full bg-kin text-sumi font-mono font-black text-[9px]">
-                      gemini-4-hydrogen
+                      {configuredModelId}
                     </span>
                     <span className="text-[10px] text-kin font-serif font-bold">
                       最新AIルート最適化
@@ -892,31 +975,31 @@ export default function AiConciergeView({
               </div>
             </div>
 
-            {/* Gemini 4 Hydrogen ルート生成ボタン */}
+            {/* AI ルート生成ボタン */}
             <button
               type="button"
-              disabled={isGenerating || checkedSpotIds.size === 0}
+              disabled={isGenerating || effectiveCheckedFavorites.length === 0}
               onClick={handleGenerateFavoriteRoute}
               className="w-full py-3 rounded-xl bg-gradient-to-r from-shuiro to-shuiro-dark text-washi font-serif font-bold text-xs sm:text-sm border border-kin shadow-lg flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-50"
             >
               {isGenerating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-kin" />
-                  <span>Gemini 4 Hydrogenが最適な参拝順序を計算中...</span>
+                  <span>Gemini AIが最適な参拝順序を計算中...</span>
                 </>
               ) : (
                 <>
                   <Sparkles className="w-4 h-4 text-kin" />
                   <span>
-                    {selectedPrefecture}のお気に入り({checkedSpotIds.size}件)の最適順序を算出
+                    {selectedPrefecture}のお気に入り({effectiveCheckedFavorites.length}件)の最適順序を算出
                   </span>
                 </>
               )}
             </button>
 
-            {errorMsg && (
+            {favErrorMsg && (
               <div className="p-2.5 rounded-xl bg-shuiro/20 border border-shuiro text-washi text-xs">
-                {errorMsg}
+                {favErrorMsg}
               </div>
             )}
           </div>
@@ -1021,9 +1104,9 @@ export default function AiConciergeView({
             )}
           </button>
 
-          {errorMsg && (
+          {nearbyErrorMsg && (
             <div className="p-2.5 rounded-xl bg-shuiro/20 border border-shuiro text-washi text-xs">
-              {errorMsg}
+              {nearbyErrorMsg}
             </div>
           )}
         </div>
@@ -1067,7 +1150,7 @@ export default function AiConciergeView({
 
             {/* Googleマップの経路ナビ（複数経由地）で一発起動するボタン */}
             {buildGoogleMapsMultiStopUrl(activePlan) && (
-              <div className="pt-1.5">
+              <div className="pt-1.5 space-y-1">
                 <a
                   href={buildGoogleMapsMultiStopUrl(activePlan)}
                   target="_blank"
@@ -1078,6 +1161,12 @@ export default function AiConciergeView({
                   <span>この順番でGoogleマップ経路ナビを開く</span>
                   <ExternalLink className="w-3 h-3" />
                 </a>
+                {(activePlan.transportMode || transportMode) === 'walk_train' &&
+                  (activePlan.steps?.length || 0) > 2 && (
+                    <p className="text-[10px] text-sumi-muted text-center">
+                      ※電車・バス移動はGoogleマップ仕様上、1件目→最終地の経路で開きます。途中の社寺は各カードの「地図で見る」をご利用ください。
+                    </p>
+                  )}
               </div>
             )}
           </div>
@@ -1085,14 +1174,7 @@ export default function AiConciergeView({
           {/* ステップタイムライン */}
           <div className="space-y-3">
             {(activePlan.steps || []).map((step, index) => {
-              const matchedFav = favorites.find(
-                (f) => f.spotId === step.spotId || f.name === step.spotName
-              );
-              const matchedSpot =
-                matchedFav ||
-                spots.find((s) => s.id === step.spotId) ||
-                spots.find((s) => s.name === step.spotName);
-              const spotKey = matchedFav?.spotId || matchedSpot?.id;
+              const { spot: matchedSpot, key: spotKey } = findSpotForStep(step);
               const isVisited = spotKey ? Boolean(visitMap[spotKey]?.visited) : false;
 
               return (
@@ -1116,7 +1198,7 @@ export default function AiConciergeView({
                             {step.arrivalTime}〜{step.departureTime || ''}
                           </span>
                         )}
-                        <span>滞在: 約{step.stayMinutes}分</span>
+                        <span>滞在: 約{step.stayMinutes ?? 30}分</span>
                       </div>
                     </div>
 
@@ -1169,10 +1251,12 @@ export default function AiConciergeView({
       ) : (
         <div className="jabara-card rounded-2xl p-5 text-center space-y-2">
           <p className="font-serif font-bold text-sm text-sumi">
-            都道府県を選んでボタンを押すと、Gemini 4 Hydrogen がお気に入り神社を最も効率よく回れる順番を計算します
+            {routeMode === 'favorites'
+              ? '都道府県を選んでボタンを押すと、Gemini AI がお気に入り神社を最も効率よく回れる順番を計算します'
+              : '移動スタイルと所要時間を選んでボタンを押すと、現在地周辺のおすすめ御朱印めぐりコースを作成します'}
           </p>
           <p className="text-xs text-sumi-muted">
-            作成したルートはスマホ内に自動保存され、ワンタップでGoogleマップの複数経由地ナビとしても開けます。
+            作成したルートはスマホ内に自動保存され、ワンタップでGoogleマップの経路ナビとしても開けます。
           </p>
         </div>
       )}

@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { LogOut, BookOpen, Sparkles, Check, X, ShieldAlert } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { LogOut, BookOpen, Check } from 'lucide-react';
+import { useBackHandlerContext } from '../contexts/BackHandlerContext.jsx';
 
 /**
  * どこからでもアプリを終了（ホームに戻る/タブを閉じる）しようとした際に表示される
@@ -7,23 +8,31 @@ import { LogOut, BookOpen, Sparkles, Check, X, ShieldAlert } from 'lucide-react'
  */
 export default function ExitConfirmModal({ isOpen, onClose }) {
   const [hasRequestedClose, setHasRequestedClose] = useState(false);
+  const backCtx = useBackHandlerContext();
+
+  // モーダル開閉時に前回の「終了要求済み」表示をリセット
+  useEffect(() => {
+    if (!isOpen) {
+      setHasRequestedClose(false);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   // アプリを終了（閉じる）処理
   const handleConfirmExit = () => {
     setHasRequestedClose(true);
+    if (backCtx?.allowExitNavigation) {
+      backCtx.allowExitNavigation();
+    }
 
     try {
-      // 1. window.close() を試行
       window.close();
     } catch {}
 
-    // ブラウザのセキュリティ制限で window.close() が無効化される場合のための処理
     setTimeout(() => {
       try {
-        // 履歴を戻してホームや前のページに戻れるか試行
-        window.history.go(-1);
+        window.history.go(-2);
       } catch {}
     }, 150);
   };

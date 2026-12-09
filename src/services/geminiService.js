@@ -52,38 +52,62 @@ export function getGeminiApiKey() {
 }
 
 /**
- * Gemini APIキーを端末に保存
+ * Gemini APIキーを端末に保存（夫婦同期の競合解決用タイムスタンプも更新）
  */
 export function setGeminiApiKey(key) {
-  if (!key) {
-    localStorage.removeItem(STORAGE_KEY_API);
-  } else {
-    localStorage.setItem(STORAGE_KEY_API, key.trim());
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const cleaned = typeof key === 'string' ? key.trim() : '';
+    if (!cleaned) {
+      localStorage.removeItem(STORAGE_KEY_API);
+    } else {
+      localStorage.setItem(STORAGE_KEY_API, cleaned);
+    }
+    localStorage.setItem('goshuin_gemini_api_key_updated_at', new Date().toISOString());
+  } catch {
+    // ignore storage errors
   }
 }
 
 /**
- * 現在選択されているGeminiモデル名を取得（初期値: gemini-3.8-flash）
+ * 現在選択されているGeminiモデル名を取得（初期値: gemini-4-hydrogen）
  */
 export function getGeminiModel() {
-  const saved = localStorage.getItem(STORAGE_KEY_MODEL);
-  return saved && saved.trim() ? saved.trim() : DEFAULT_GEMINI_MODEL;
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_MODEL) : '';
+    if (saved && saved.trim()) {
+      return saved.trim().replace(/^models\//i, '');
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_GEMINI_MODEL;
 }
 
 /**
  * 使用するGeminiモデル名を端末に保存
  */
 export function setGeminiModel(modelId) {
-  localStorage.setItem(STORAGE_KEY_MODEL, modelId.trim() || DEFAULT_GEMINI_MODEL);
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const cleaned = typeof modelId === 'string' ? modelId.trim().replace(/^models\//i, '') : '';
+    localStorage.setItem(STORAGE_KEY_MODEL, cleaned || DEFAULT_GEMINI_MODEL);
+    localStorage.setItem('goshuin_settings_updated_at', new Date().toISOString());
+  } catch {
+    // ignore storage errors
+  }
 }
 
 /**
  * 指定されたモデルIDでGoogle Generative Language APIへリクエストを送る内部関数
+ * - APIキーはURLではなく x-goog-api-key ヘッダーで送信
+ * - タイムアウト（45秒）付き
  */
 async function requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, tools = null) {
+  const cleanModel = String(modelId || DEFAULT_GEMINI_MODEL).replace(/^models\//i, '');
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    modelId
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    cleanModel
+  )}:generateContent`;
 
   const payload = {
     contents: [
@@ -91,21 +115,54 @@ async function requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, t
         role: 'user',
         parts
       }
-    ],
-    generationConfig
+    ]
   };
+
+  if (generationConfig && Object.keys(generationConfig).length > 0) {
+    payload.generationConfig = generationConfig;
+  }
 
   if (tools) {
     payload.tools = tools;
   }
 
-  return await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(payload)
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 45000);
+  try {
+    return await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function parseJsonSafely(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // fall through
+      }
+    }
+    throw new Error('AIからの応答データ形式を読み取れませんでした。もう一度お試しください。');
+  }
 }
 
 /**
@@ -114,9 +171,9 @@ async function requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, t
 async function callGeminiApi({
   parts,
   responseSchema = null,
-  temperature = 0.35,
   useGoogleSearch = false,
-  preferredModel = null
+  preferredModel = null,
+  returnMeta = false
 }) {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
@@ -124,23 +181,21 @@ async function callGeminiApi({
   }
 
   const primaryModel = preferredModel || getGeminiModel();
-  const generationConfig = {
-    temperature
-  };
+  const generationConfig = {};
 
   if (responseSchema && !useGoogleSearch) {
     generationConfig.responseMimeType = 'application/json';
     generationConfig.responseSchema = responseSchema;
   }
 
+  // Gemini 2.5 は廃止済みのため除外し、現行サポートモデルのみでフォールバック
   const candidateModels = [
     primaryModel,
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
     'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-    'gemini-2.5-flash'
+    'gemini-3.1-flash-lite'
   ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
 
   let response = null;
@@ -152,13 +207,28 @@ async function callGeminiApi({
 
   for (const modelId of candidateModels) {
     usedModel = modelId;
-    response = await requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, tools);
+    try {
+      response = await requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, tools);
+    } catch (netErr) {
+      lastStatus = 0;
+      lastErrorText =
+        netErr?.name === 'AbortError'
+          ? '通信がタイムアウトしました。電波状況をご確認のうえ再試行してください。'
+          : netErr?.message || 'ネットワーク通信エラー';
+      response = null;
+      continue;
+    }
+
     if (response.ok) {
       break;
     }
     if (useGoogleSearch && response.status === 400) {
-      response = await requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, null);
-      if (response.ok) break;
+      try {
+        response = await requestGeminiEndpoint(modelId, parts, generationConfig, apiKey, null);
+        if (response.ok) break;
+      } catch {
+        // fall through to error handling
+      }
     }
 
     lastStatus = response.status;
@@ -168,18 +238,25 @@ async function callGeminiApi({
     } catch {
       lastErrorText = response.statusText;
     }
-    if (response.status !== 404) {
+    // 404（モデル非対応）、429（一時的なレート上限）、500/503（サーバー混雑）は次モデルへフォールバック
+    if (![404, 429, 500, 503].includes(response.status)) {
       break;
     }
   }
 
   if (!response || !response.ok) {
-    throw new Error(`Gemini APIエラー (${lastStatus}): ${lastErrorText}`);
+    throw new Error(`Gemini APIエラー (${lastStatus || '通信失敗'}): ${lastErrorText}`);
   }
 
   const data = await response.json();
   const candidate = data?.candidates?.[0];
-  const text = candidate?.content?.parts?.map((p) => p.text || '').join('\n') || '';
+  // 思考モデルが返す thought: true パートを除外して本文のみを連結
+  const text =
+    (candidate?.content?.parts || [])
+      .filter((p) => p && !p.thought && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('\n')
+      .trim() || '';
   if (!text) {
     throw new Error('AIからの応答テキストが空でした。');
   }
@@ -193,32 +270,37 @@ async function callGeminiApi({
       uri: w.uri
     }));
 
+  let result;
   if (responseSchema && !useGoogleSearch) {
-    return JSON.parse(text);
+    result = parseJsonSafely(text);
+  } else if (useGoogleSearch) {
+    result = { text, webSources };
+  } else {
+    result = text;
   }
 
-  if (useGoogleSearch) {
-    return { text, webSources };
-  }
-
-  return text;
+  return returnMeta ? { data: result, usedModel } : result;
 }
 
 /**
  * 機能1: 寺社のAI深掘り解説＋Web上の実在御朱印レポート（ホトカミ・Instagram・公式情報）を検索・生成
  */
 export async function generateSpotAiGuide(spot) {
+  const safeAddress = spot?.address || '日本';
+  const hasCoords = Number.isFinite(Number(spot?.lat)) && Number.isFinite(Number(spot?.lng));
+  const coordNote = hasCoords ? `（緯度:${spot.lat}, 経度:${spot.lng}）` : '';
+
   const prompt = `
 あなたは日本の神社仏閣と御朱印文化に精通した専門リサーチャーです。
 以下の「所在地が一致する特定の1寺社」について、ホトカミ（hotokami.jp）・Instagram・公式サイト等の授与実績に基づきJSON形式で作成してください。
-※全国に同名の神社・寺院がある場合は、必ず所在地「${spot.address || '日本'}」（緯度:${spot.lat}, 経度:${spot.lng}）の寺社だけに限定し、他県・他地域の同名神社の御朱印情報を絶対に混ぜないでください。
+※全国に同名の神社・寺院がある場合は、必ず所在地「${safeAddress}」${coordNote}の寺社だけに限定し、他県・他地域の同名神社の御朱印情報を絶対に混ぜないでください。
 
 【対象寺社】
-- 名称: ${spot.name}
-- 種別: ${spot.type === 'shrine' ? '神社' : '寺院'}
-- 宗派・系統: ${spot.denomination || '不明'}
-- 所在地: ${spot.address || '日本'}
-- 緯度経度: ${spot.lat}, ${spot.lng}
+- 名称: ${spot?.name || '名称不明'}
+- 種別: ${spot?.type === 'shrine' ? '神社' : '寺院'}
+- 宗派・系統: ${spot?.denomination || '不明'}
+- 所在地: ${safeAddress}
+${hasCoords ? `- 緯度経度: ${spot.lat}, ${spot.lng}` : ''}
 
 【重要】
 - realGoshuinList には、この所在地の寺社で実際に授与されている（ホトカミ等で確認されている）御朱印の種類、デザイン特徴、初穂料目安、授与形態（直書き／書き置き等）を2〜3件挙げてください。
@@ -283,16 +365,14 @@ export async function generateSpotAiGuide(spot) {
 
   const structuredGuide = await callGeminiApi({
     parts: [{ text: prompt }],
-    responseSchema: schema,
-    temperature: 0.3
+    responseSchema: schema
   });
 
   try {
-    const searchPrompt = `site:hotokami.jp または公式情報をもとに、「${spot.name}」（所在地: ${spot.address}）の御朱印授与実績（確実に御朱印があるか・直書き/書置き・最新の限定御朱印・初穂料・受付時間）を、他県の同名社寺と絶対に混同しないよう注意して簡潔にまとめてください。`;
+    const searchPrompt = `site:hotokami.jp または公式情報をもとに、「${spot?.name || ''}」（所在地: ${safeAddress}）の御朱印授与実績（確実に御朱印があるか・直書き/書置き・最新の限定御朱印・初穂料・受付時間）を、他県の同名社寺と絶対に混同しないよう注意して簡潔にまとめてください。`;
     const grounded = await callGeminiApi({
       parts: [{ text: searchPrompt }],
-      useGoogleSearch: true,
-      temperature: 0.2
+      useGoogleSearch: true
     });
     structuredGuide.webSearchSummary = grounded.text;
     structuredGuide.webSources = grounded.webSources || [];
@@ -308,16 +388,19 @@ export async function generateSpotAiGuide(spot) {
  * 墨書（達筆な文字）の解読・朱印の意味・ご利益を鑑定する
  */
 export async function analyzeGoshuinPhotoWithAi(spot, photoDataUrl) {
-  const matches = photoDataUrl.match(/^data:(.+?);base64,(.+)$/);
+  if (typeof photoDataUrl !== 'string') {
+    throw new Error('画像データが選択されていません。');
+  }
+  const matches = photoDataUrl.match(/^data:([^;]+);base64,([\s\S]+)$/);
   if (!matches) {
     throw new Error('画像データの形式が不正です。');
   }
-  const mimeType = matches[1];
-  const base64Data = matches[2];
+  const mimeType = matches[1].trim();
+  const base64Data = matches[2].replace(/\s+/g, '');
 
   const prompt = `
 あなたは書道・古文書・神社仏閣の御朱印鑑定の専門家です。
-添付された御朱印の写真（参拝先候補: ${spot.name}）を注意深く観察し、以下の項目をJSONで解読・解説してください。
+添付された御朱印の写真（参拝先候補: ${spot?.name || '不明な寺社'}）を注意深く観察し、以下の項目をJSONで解読・解説してください。
 
 1. calligraphyReading: 中央や左右に墨で書かれている主な文字（墨書・揮毫）の解読（奉拝・寺社名・御本尊名・日付など）
 2. sealReading: 押されている赤い朱印やスタンプ・梵字・モチーフの特徴と読み取れる文字
@@ -369,8 +452,7 @@ export async function analyzeGoshuinPhotoWithAi(spot, photoDataUrl) {
         }
       }
     ],
-    responseSchema: schema,
-    temperature: 0.25
+    responseSchema: schema
   });
 }
 
@@ -378,12 +460,15 @@ export async function analyzeGoshuinPhotoWithAi(spot, photoDataUrl) {
  * 機能3: 過去にいただいた御朱印の写真から「寺社名・参拝日・場所（都道府県市区町村）・種別（神社/寺院）・メモ」をAIで自動読み取りする関数
  */
 export async function extractPastGoshuinFromPhoto(photoDataUrl) {
-  const matches = photoDataUrl.match(/^data:(.+?);base64,(.+)$/);
+  if (typeof photoDataUrl !== 'string') {
+    throw new Error('画像データが選択されていません。');
+  }
+  const matches = photoDataUrl.match(/^data:([^;]+);base64,([\s\S]+)$/);
   if (!matches) {
     throw new Error('画像データの形式が不正です。');
   }
-  const mimeType = matches[1];
-  const base64Data = matches[2];
+  const mimeType = matches[1].trim();
+  const base64Data = matches[2].replace(/\s+/g, '');
 
   const prompt = `
 あなたは日本の御朱印の鑑定・読み取りの専門家です。
@@ -427,8 +512,7 @@ export async function extractPastGoshuinFromPhoto(photoDataUrl) {
         }
       }
     ],
-    responseSchema: schema,
-    temperature: 0.2
+    responseSchema: schema
   });
 }
 
@@ -437,20 +521,34 @@ export async function extractPastGoshuinFromPhoto(photoDataUrl) {
  */
 export async function generateAiPilgrimageRoute({
   userLocation,
-  spots,
-  visitMap,
+  spots = [],
+  visitMap = {},
   transportMode = 'walk_train',
   durationHours = 3
 }) {
-  // 御朱印有力（hasGoshuin=true）の社寺を最優先で候補に選ぶ（無人小祠を除外）
-  const prioritizedSpots = [
-    ...spots.filter((s) => s.hasGoshuin),
-    ...spots.filter((s) => !s.hasGoshuin)
-  ];
-  const candidateSpots = prioritizedSpots.slice(0, 18).map((s) => ({
+  if (!Array.isArray(spots) || spots.length === 0) {
+    throw new Error('周辺の社寺リストがまだ取得できていません。マップタブで周辺の社寺を読み込んでからお試しください。');
+  }
+
+  const safeLat = Number.isFinite(Number(userLocation?.lat)) ? Number(userLocation.lat) : 34.6494;
+  const safeLng = Number.isFinite(Number(userLocation?.lng)) ? Number(userLocation.lng) : 134.9961;
+
+  // 御朱印有力（hasGoshuin=true）を最優先しつつ、現在地から近い順に18件を厳選
+  const sortedByDist = [...spots].sort((a, b) => {
+    const aHas = a.hasGoshuin ? 0 : 1;
+    const bHas = b.hasGoshuin ? 0 : 1;
+    if (aHas !== bHas) return aHas - bHas;
+    const da = Number.isFinite(a.distanceKm) ? a.distanceKm : 9999;
+    const db = Number.isFinite(b.distanceKm) ? b.distanceKm : 9999;
+    return da - db;
+  });
+
+  const candidateSpots = sortedByDist.slice(0, 18).map((s) => ({
     id: s.id,
     name: s.name,
     address: s.address || '',
+    lat: s.lat,
+    lng: s.lng,
     type: s.type === 'shrine' ? '神社' : '寺院',
     denomination: s.denomination,
     hasGoshuinLikely: Boolean(s.hasGoshuin),
@@ -467,11 +565,11 @@ export async function generateAiPilgrimageRoute({
 
   const prompt = `
 あなたは御朱印めぐりの旅プランナーです。
-現在地（緯度:${userLocation.lat}, 経度:${userLocation.lng}）の周辺にある以下の神社仏閣リストから、
+現在地（緯度:${safeLat}, 経度:${safeLng}）の周辺にある以下の神社仏閣リストから、
 「${modeLabel}」「所要時間：約${durationHours}時間」で楽しく回れる最適な御朱印めぐりコース（3〜5箇所）を提案してください。
 【必須ルール】
 - ホトカミ（hotokami.jp）や公式情報で御朱印の授与実績が確実にある有名な神社・寺院（hasGoshuinLikely: true 等）だけを厳選し、御朱印のない小さな無人祠は選ばないでください。
-- 未参拝のスポットを優先しつつ、地理的に無理のない順番で組んでください。
+- 未参拝のスポットを優先しつつ、緯度・経度をもとに地理的に無理のない順番で組んでください。
 
 【候補スポット一覧】
 ${JSON.stringify(candidateSpots, null, 2)}
@@ -524,11 +622,17 @@ ${JSON.stringify(candidateSpots, null, 2)}
     required: ['courseTitle', 'concept', 'totalEstimatedTime', 'steps', 'closingAdvice']
   };
 
-  return await callGeminiApi({
+  const { data: routeResult, usedModel } = await callGeminiApi({
     parts: [{ text: prompt }],
     responseSchema: schema,
-    temperature: 0.45
+    returnMeta: true
   });
+
+  return {
+    ...routeResult,
+    transportMode,
+    modelUsed: usedModel
+  };
 }
 
 /**
@@ -582,6 +686,7 @@ export async function generateFavoritePrefectureRoute({
 - 出発時刻の目安: ${startTime}頃
 - ${startContext}
 - すべての候補スポット（全${spotsPayload.length}件）を steps に含め、緯度・経度および実際の道路・鉄道路線に基づき、一筆書きで無駄な往復がない最適順序（order: 1〜${spotsPayload.length}）を計算してください。
+- 各スポットの memo 欄に受付時間・休業日・駐車場・限定御朱印などの記載がある場合は必ずスケジュールやアドバイスに反映してください。
 - 社務所・授与所の受付時間（原則9:00〜16:30頃、山間部や兼務社は早め）も考慮した到着・出発目安時刻（arrivalTime / departureTime）を入れてください。
 
 【お気に入り登録スポット一覧】
@@ -668,18 +773,18 @@ ${JSON.stringify(spotsPayload, null, 2)}
     ]
   };
 
-  // Gemini 4 Hydrogen (gemini-4-hydrogen) を最優先で指定して呼び出す
-  const result = await callGeminiApi({
+  // ユーザーがAI設定で選択したモデルを優先して呼び出す
+  const { data: result, usedModel } = await callGeminiApi({
     parts: [{ text: prompt }],
     responseSchema: schema,
-    temperature: 0.3,
-    preferredModel: 'gemini-4-hydrogen'
+    returnMeta: true
   });
 
   return {
     ...result,
     prefecture,
-    modelUsed: 'gemini-4-hydrogen'
+    transportMode,
+    modelUsed: usedModel
   };
 }
 

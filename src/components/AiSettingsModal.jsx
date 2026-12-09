@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { X, KeyRound, Sparkles, Check, ExternalLink, ShieldCheck, Cpu, ChevronLeft } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { X, KeyRound, Sparkles, Check, ExternalLink, ShieldCheck, Cpu, ChevronLeft, Eye, EyeOff } from 'lucide-react';
 import {
   AVAILABLE_GEMINI_MODELS,
   DEFAULT_GEMINI_MODEL,
@@ -8,20 +8,39 @@ import {
   getGeminiModel,
   setGeminiModel
 } from '../services/geminiService.js';
+import {
+  getSavedCouplePasscode,
+  syncCoupleGoshuinData
+} from '../services/coupleSyncService.js';
 
 /**
- * Gemini APIキーと使用モデル（デフォルト: gemini-3.8-flash）をスマホ端末内に保存する設定モーダル
+ * Gemini APIキーと使用モデル（デフォルト: gemini-4-hydrogen）をスマホ端末内に保存する設定モーダル
  * サーバーを介さず端末（localStorage）から直接Google APIへ通信するため、家のPCを消していても外出先で24時間動作します
  */
 export default function AiSettingsModal({ isOpen, onClose, onUpdated }) {
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
   const [selectedModel, setSelectedModel] = useState(DEFAULT_GEMINI_MODEL);
   const [customModel, setCustomModel] = useState('');
   const [savedToast, setSavedToast] = useState(false);
+  const closeTimerRef = useRef(null);
 
   useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
     if (isOpen) {
       setApiKeyInput(getGeminiApiKey());
+      setShowApiKey(false);
       const currentModel = getGeminiModel();
       const isPreset = AVAILABLE_GEMINI_MODELS.some((m) => m.id === currentModel);
       if (isPreset) {
@@ -39,15 +58,21 @@ export default function AiSettingsModal({ isOpen, onClose, onUpdated }) {
 
   const handleSave = (e) => {
     e.preventDefault();
+    if (savedToast) return;
     setGeminiApiKey(apiKeyInput);
+    const cleanedCustom = customModel.trim().replace(/^models\//i, '');
     const finalModel =
       selectedModel === 'custom'
-        ? customModel.trim() || DEFAULT_GEMINI_MODEL
+        ? cleanedCustom || DEFAULT_GEMINI_MODEL
         : selectedModel;
     setGeminiModel(finalModel);
+    if (getSavedCouplePasscode()) {
+      syncCoupleGoshuinData().catch(() => {});
+    }
     setSavedToast(true);
-    if (onUpdated) onUpdated(Boolean(apiKeyInput.trim()));
-    setTimeout(() => {
+    if (onUpdated) onUpdated(Boolean(getGeminiApiKey()));
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
       setSavedToast(false);
       onClose();
     }, 650);
@@ -123,15 +148,25 @@ export default function AiSettingsModal({ isOpen, onClose, onUpdated }) {
                 Google AI Studioで取得 <ExternalLink className="w-3 h-3" />
               </a>
             </div>
-            <input
-              type="password"
-              value={apiKeyInput}
-              onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder="AIzaSy..."
-              className="w-full rounded-xl border border-washi-border bg-washi px-3.5 py-2.5 text-xs font-mono text-sumi focus:outline-none focus:border-shuiro"
-            />
+            <div className="relative">
+              <input
+                type={showApiKey ? 'text' : 'password'}
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder="AIzaSy..."
+                className="w-full rounded-xl border border-washi-border bg-washi pl-3.5 pr-10 py-2.5 text-xs font-mono text-sumi focus:outline-none focus:border-shuiro"
+              />
+              <button
+                type="button"
+                onClick={() => setShowApiKey((v) => !v)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-sumi-muted hover:text-sumi p-1"
+                title={showApiKey ? 'APIキーを隠す' : 'APIキーを表示'}
+              >
+                {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             <p className="text-[10px] text-sumi-muted">
-              ※月10ドルのご予算があれば、Gemini 3.8 Flashで月間数千〜数万回の御朱印写真鑑定＆寺社ガイドが余裕で使えます。
+              ※Gemini 4 Hydrogen や Flash / Flash-Lite モデルを使えば、御朱印写真鑑定や最適巡拝ルート作成を低コストで利用できます。
             </p>
           </div>
 
@@ -212,7 +247,8 @@ export default function AiSettingsModal({ isOpen, onClose, onUpdated }) {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl bg-shuiro text-washi font-serif font-bold text-sm shadow-lg flex items-center justify-center gap-2 active:scale-95 transition"
+            disabled={savedToast}
+            className="w-full py-3 rounded-xl bg-shuiro text-washi font-serif font-bold text-sm shadow-lg flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-70"
           >
             {savedToast ? (
               <>

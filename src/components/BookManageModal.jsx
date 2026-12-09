@@ -15,7 +15,8 @@ import {
   saveGoshuinBook,
   deleteGoshuinBook,
   compressImageToBase64,
-  rotateBase64Image90
+  rotateBase64Image90,
+  formatLocalDateIso
 } from '../db/database.js';
 
 /**
@@ -52,7 +53,7 @@ export default function BookManageModal({
       setName('');
       setCoverPhoto(null);
       setBackPhoto(null);
-      setStartedDate(new Date().toISOString().slice(0, 10));
+      setStartedDate(formatLocalDateIso());
       setMemo('');
     }
   }, [book, isOpen]);
@@ -98,6 +99,8 @@ export default function BookManageModal({
       setIsRotatingCover(true);
       const rotated = await rotateBase64Image90(coverPhoto, true);
       setCoverPhoto(rotated);
+    } catch {
+      alert('表紙画像の回転に失敗しました。');
     } finally {
       setIsRotatingCover(false);
     }
@@ -110,6 +113,8 @@ export default function BookManageModal({
       setIsRotatingBack(true);
       const rotated = await rotateBase64Image90(backPhoto, true);
       setBackPhoto(rotated);
+    } catch {
+      alert('裏表紙画像の回転に失敗しました。');
     } finally {
       setIsRotatingBack(false);
     }
@@ -158,14 +163,19 @@ export default function BookManageModal({
       await deleteGoshuinBook(book.id);
       if (onDeleted) onDeleted(book.id);
       onClose();
+    } catch (err) {
+      console.error('御朱印帳の削除に失敗:', err);
+      alert('削除中にエラーが発生しました。');
     } finally {
       setIsProcessing(false);
     }
   };
 
+  const isBusy = isProcessing || isRotatingCover || isRotatingBack;
+
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-sumi/75 backdrop-blur-sm">
-      <div className="absolute inset-0" onClick={onClose} />
+      <div className="absolute inset-0" onClick={() => { if (!isBusy) onClose(); }} />
 
       <div className="relative z-10 w-full max-w-[430px] max-h-[90vh] safe-modal-sheet washi-pattern rounded-t-3xl sm:rounded-3xl border-t-2 sm:border-2 border-kin shadow-2xl flex flex-col animate-slide-up overflow-hidden">
         {/* スマホ用グラブバー */}
@@ -385,13 +395,13 @@ export default function BookManageModal({
           <div className="pt-2 space-y-2">
             <button
               type="submit"
-              disabled={isProcessing}
+              disabled={isBusy}
               className="w-full py-3 rounded-2xl bg-shuiro text-washi font-serif font-bold text-sm shadow-md border border-kin/40 flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-60"
             >
-              {isProcessing ? (
+              {isBusy ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-kin" />
-                  <span>保存中...</span>
+                  <span>{isProcessing ? '保存中...' : '画像処理中...'}</span>
                 </>
               ) : (
                 <>
@@ -405,8 +415,8 @@ export default function BookManageModal({
               <button
                 type="button"
                 onClick={handleDelete}
-                disabled={isProcessing}
-                className="w-full py-2.5 rounded-2xl bg-washi border border-shuiro/40 text-shuiro font-serif font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-shuiro/10 transition active:scale-95"
+                disabled={isBusy}
+                className="w-full py-2.5 rounded-2xl bg-washi border border-shuiro/40 text-shuiro font-serif font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-shuiro/10 transition active:scale-95 disabled:opacity-60"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>この御朱印帳を削除（中の御朱印は未分類に戻ります）</span>

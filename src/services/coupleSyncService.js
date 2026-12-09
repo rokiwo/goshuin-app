@@ -1,4 +1,4 @@
-import { db } from '../db/database.js';
+import { db, toFiniteCoord } from '../db/database.js';
 import {
   getGeminiApiKey,
   setGeminiApiKey,
@@ -8,17 +8,20 @@ import {
 
 const STORAGE_KEY_PASSCODE = 'goshuin_couple_passcode';
 const STORAGE_KEY_LAST_SYNC = 'goshuin_couple_last_sync';
+const STORAGE_KEY_PENDING_DEL_VISITS = 'goshuin_pending_deleted_visits';
+const STORAGE_KEY_PENDING_DEL_BOOKS = 'goshuin_pending_deleted_books';
 const STORAGE_KEY_PENDING_DEL_FAVS = 'goshuin_pending_deleted_favs';
 
-// ★連続お気に入り操作や同時同期による上書き競合を防ぐ直列ロックキュー
+// ★連続操作や手動・自動同期の同時実行による上書き競合を防ぐ直列ロックキュー
 let activeSyncPromise = null;
 let pendingRerunAfterActive = false;
+let pendingPasscodeOverride = null;
 let lastAutoSyncStartedAt = 0;
 
-function readPendingDeletedFavs() {
+function readPendingDeletedMap(storageKey) {
   try {
     if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_DEL_FAVS);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -27,33 +30,55 @@ function readPendingDeletedFavs() {
   }
 }
 
-function writePendingDeletedFavs(mapObj) {
+function writePendingDeletedMap(storageKey, mapObj) {
   try {
     if (typeof localStorage === 'undefined') return;
     if (!mapObj || Object.keys(mapObj).length === 0) {
-      localStorage.removeItem(STORAGE_KEY_PENDING_DEL_FAVS);
+      localStorage.removeItem(storageKey);
     } else {
-      localStorage.setItem(STORAGE_KEY_PENDING_DEL_FAVS, JSON.stringify(mapObj));
+      localStorage.setItem(storageKey, JSON.stringify(mapObj));
     }
   } catch {
     // ignore storage quota errors
   }
 }
 
+function markPendingDeleted(storageKey, id, deletedAtIso = new Date().toISOString()) {
+  if (!id) return;
+  const cur = readPendingDeletedMap(storageKey);
+  cur[id] = deletedAtIso;
+  writePendingDeletedMap(storageKey, cur);
+}
+
+function clearPendingDeleted(storageKey, id) {
+  if (!id) return;
+  const cur = readPendingDeletedMap(storageKey);
+  if (cur[id]) {
+    delete cur[id];
+    writePendingDeletedMap(storageKey, cur);
+  }
+}
+
+function clearSyncedPendingDeletes(storageKey, syncedSnapshot) {
+  const latest = readPendingDeletedMap(storageKey);
+  let changed = false;
+  for (const [id, syncedIso] of Object.entries(syncedSnapshot || {})) {
+    if (latest[id] === syncedIso) {
+      delete latest[id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    writePendingDeletedMap(storageKey, latest);
+  }
+}
+
 export function markLocalFavoriteDeleted(spotId, deletedAtIso = new Date().toISOString()) {
-  if (!spotId) return;
-  const cur = readPendingDeletedFavs();
-  cur[spotId] = deletedAtIso;
-  writePendingDeletedFavs(cur);
+  markPendingDeleted(STORAGE_KEY_PENDING_DEL_FAVS, spotId, deletedAtIso);
 }
 
 export function clearLocalFavoriteDeleted(spotId) {
-  if (!spotId) return;
-  const cur = readPendingDeletedFavs();
-  if (cur[spotId]) {
-    delete cur[spotId];
-    writePendingDeletedFavs(cur);
-  }
+  clearPendingDeleted(STORAGE_KEY_PENDING_DEL_FAVS, spotId);
 }
 
 // ふたりカレと同方式：AES-GCM 256bit で暗号化され、合言葉（0731）を知っている2人しか復号できないクラウド保管庫
@@ -299,9 +324,11 @@ async function fetchCloudVault(forWrite = false) {
           const parsed = JSON.parse(rawContent);
           const decrypted = await decryptVaultPayload(parsed);
           if (decrypted) return decrypted;
+          // 既存データがあるのに復号できなかった場合は上書き破壊を防ぐためエラー扱い
+          gistNetworkFailed = true;
         }
       }
-    } else if (res.status !== 404) {
+    } else {
       gistNetworkFailed = true;
     }
   } catch (err) {
@@ -309,9 +336,9 @@ async function fetchCloudVault(forWrite = false) {
     console.warn('Gist vault fetch warning:', err);
   }
 
-  // ★重要：書き込み同期時にGist通信が一時エラーだった場合、古い同梱JSONで上書きして相手のお気に入りを消さないよう中断する
+  // ★重要：書き込み同期時にGist取得・復号エラーだった場合、古い同梱JSONや空データで上書きしないよう中断する
   if (forWrite && gistNetworkFailed) {
-    throw new Error('クラウド保管庫への一時的な通信エラーのため、上書き防止のため同期を保留しました。');
+    throw new Error('クラウド保管庫の取得に失敗したため、データ保護のため同期を保留しました。');
   }
 
   // 2. フォールバック（初回または読み取り専用時のみ）：アプリ同梱の暗号化データファイルから取得
@@ -332,14 +359,14 @@ async function fetchCloudVault(forWrite = false) {
 }
 
 /**
- * クラウド（Secret Gist ＆ GitHubリポジトリ内暗号化ファイル）へAES-GCM 256bitで暗号化して保存
+ * クラウド（Secret Gist、1MB未満時はリポジトリ暗号化ファイルも併用）へAES-GCM 256bitで暗号化して保存
  */
 async function saveCloudVault(cloudData) {
   const { token, gistId } = getCloudVaultCredentials();
   const encryptedPayload = await encryptVaultData(cloudData);
-  const encryptedJsonStr = JSON.stringify(encryptedPayload, null, 2);
+  const encryptedJsonStr = JSON.stringify(encryptedPayload);
 
-  // 1. Secret Gist に保存（即時反映用）
+  // 1. Secret Gist に保存（即時反映用）— 必ず先に成否確認する
   const gistRes = await fetch(`https://api.github.com/gists/${gistId}`, {
     method: 'PATCH',
     headers: {
@@ -356,104 +383,79 @@ async function saveCloudVault(cloudData) {
     })
   });
 
-  // 2. リポジトリ内の public/couple-vault-encrypted.json にもバックグラウンドで暗号化保存（アプリ本体同梱バックアップ）
-  try {
-    const getFileRes = await fetch(`${REPO_API_URL}?ref=main`, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`
-      },
-      cache: 'no-store'
-    });
-    let sha = undefined;
-    if (getFileRes.ok) {
-      const fileMeta = await getFileRes.json();
-      sha = fileMeta.sha;
-    }
-    await fetch(REPO_API_URL, {
-      method: 'PUT',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        message: 'chore: update encrypted couple vault',
-        content: utf8ToBase64(encryptedJsonStr),
-        branch: 'main',
-        ...(sha ? { sha } : {})
-      })
-    }).catch(() => {});
-  } catch {
-    // リポジトリ保存失敗時はGist側でカバー
-  }
-
   if (!gistRes.ok) {
     throw new Error(`クラウド保存エラー (${gistRes.status})`);
+  }
+
+  // 2. GitHub Contents API は 1MB 上限のため、700KB未満の小容量時のみリポジトリバックアップを更新（大容量時の無駄なメモリ膨張と403/422エラーを回避）
+  if (encryptedJsonStr.length < 700000) {
+    (async () => {
+      try {
+        const getFileRes = await fetch(`${REPO_API_URL}?ref=main`, {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`
+          },
+          cache: 'no-store'
+        });
+        let sha = undefined;
+        if (getFileRes.ok) {
+          const fileMeta = await getFileRes.json();
+          sha = fileMeta.sha;
+        }
+        await fetch(REPO_API_URL, {
+          method: 'PUT',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            message: 'chore: update encrypted couple vault',
+            content: utf8ToBase64(encryptedJsonStr),
+            branch: 'main',
+            ...(sha ? { sha } : {})
+          })
+        });
+      } catch {
+        // リポジトリバックアップ失敗時はGist側でカバー
+      }
+    })();
   }
 }
 
 /**
- * クラウドから指定した御朱印記録を削除する関数
+ * クラウドから指定した御朱印記録を削除する関数（直列キュー＋未送信削除キュー経由）
  */
 export async function deleteCoupleGoshuinRecord(spotId) {
   const passcode = getSavedCouplePasscode().trim();
   if (!isValidCouplePasscodeClient(passcode) || !spotId) {
     return { ok: false, skipped: true };
   }
-
-  const cloudData = await fetchCloudVault(true);
-  const visitsMap = cloudData.visitsMap || {};
-  const deletedMap = cloudData.deletedMap || {};
-
-  delete visitsMap[spotId];
-  deletedMap[spotId] = new Date().toISOString();
-
-  await saveCloudVault({
-    ...cloudData,
-    visitsMap,
-    deletedMap,
-    updatedAt: new Date().toISOString()
-  });
-
-  return { ok: true, deletedSpotId: spotId };
+  markPendingDeleted(STORAGE_KEY_PENDING_DEL_VISITS, spotId);
+  return syncCoupleGoshuinData();
 }
 
 /**
- * クラウドから実物御朱印帳を削除する関数
+ * クラウドから実物御朱印帳を削除する関数（直列キュー＋未送信削除キュー経由）
  */
 export async function deleteCoupleGoshuinBook(bookId) {
   const passcode = getSavedCouplePasscode().trim();
   if (!isValidCouplePasscodeClient(passcode) || !bookId) {
     return { ok: false, skipped: true };
   }
-
-  const cloudData = await fetchCloudVault(true);
-  const booksMap = cloudData.booksMap || {};
-  const deletedBooksMap = cloudData.deletedBooksMap || {};
-
-  delete booksMap[bookId];
-  deletedBooksMap[bookId] = new Date().toISOString();
-
-  await saveCloudVault({
-    ...cloudData,
-    booksMap,
-    deletedBooksMap,
-    updatedAt: new Date().toISOString()
-  });
-
-  return { ok: true, deletedBookId: bookId };
+  markPendingDeleted(STORAGE_KEY_PENDING_DEL_BOOKS, bookId);
+  return syncCoupleGoshuinData();
 }
 
 /**
- * クラウドからお気に入り社寺を削除する関数
+ * クラウドからお気に入り社寺を削除する関数（直列キュー＋未送信削除キュー経由）
  */
 export async function deleteCoupleFavoriteSpot(spotId) {
   const passcode = getSavedCouplePasscode().trim();
   if (!isValidCouplePasscodeClient(passcode) || !spotId) {
     return { ok: false, skipped: true };
   }
-
   markLocalFavoriteDeleted(spotId);
   return syncCoupleGoshuinData();
 }
@@ -474,16 +476,16 @@ export async function syncCoupleIfConnectedThrottled(minIntervalMs = 8000) {
 }
 
 /**
- * クラウド（AES-GCM 256bit 暗号化保管庫）と端末内（IndexedDB）の御朱印帳・お気に入りデータを双方向マージ同期する関数
- * ★連続でお気に入りON/OFFを押した際の上書き競合を防ぐため直列キューで安全に実行します
- * @param {string} customPasscode 入力された合言葉（省略時は保存済み合言葉を使用）
+ * クラウド（AES-GCM 256bit 暗号化保管庫）と端末内（IndexedDB）を直列ロックキューで安全に双方向マージ同期
+ * ★customPasscode 指定（手動同期）も含めすべて単一直列ロックに乗せ、並列競合を完全防止
+ * @param {string|null} customPasscode 入力された合言葉（省略時は保存済み合言葉を使用）
  */
 export async function syncCoupleGoshuinData(customPasscode = null) {
   if (customPasscode !== null) {
-    if (activeSyncPromise) {
-      await activeSyncPromise.catch(() => {});
+    if (!isValidCouplePasscodeClient(customPasscode)) {
+      throw new Error('合言葉が正しくありません。お二人の合言葉をご確認ください。');
     }
-    return runSingleCoupleSync(customPasscode);
+    pendingPasscodeOverride = customPasscode;
   }
 
   if (activeSyncPromise) {
@@ -495,7 +497,9 @@ export async function syncCoupleGoshuinData(customPasscode = null) {
     let lastResult = { ok: false, skipped: true };
     do {
       pendingRerunAfterActive = false;
-      lastResult = await runSingleCoupleSync(null);
+      const codeForRun = pendingPasscodeOverride;
+      pendingPasscodeOverride = null;
+      lastResult = await runSingleCoupleSync(codeForRun);
     } while (pendingRerunAfterActive);
     return lastResult;
   })();
@@ -517,7 +521,7 @@ async function runSingleCoupleSync(customPasscode = null) {
   }
 
   if (!isValidCouplePasscodeClient(passcode)) {
-    throw new Error('合言葉が正しくありません。（合言葉: 0731）');
+    throw new Error('合言葉が正しくありません。お二人の合言葉をご確認ください。');
   }
 
   // 1. クラウドから最新の暗号化共有データを取得・復号（forWrite=trueで古いCDNフォールバック上書きを防止）
@@ -527,14 +531,18 @@ async function runSingleCoupleSync(customPasscode = null) {
   const localVisits = await db.visits.toArray();
   const localBooks = await db.books.toArray();
   const localFavorites = await db.favorites.toArray();
-  const pendingDeletedFavsSnapshot = readPendingDeletedFavs();
+  const pendingDeletedVisitsSnapshot = readPendingDeletedMap(STORAGE_KEY_PENDING_DEL_VISITS);
+  const pendingDeletedBooksSnapshot = readPendingDeletedMap(STORAGE_KEY_PENDING_DEL_BOOKS);
+  const pendingDeletedFavsSnapshot = readPendingDeletedMap(STORAGE_KEY_PENDING_DEL_FAVS);
 
   // 3. 現在の設定（Gemini APIキー、御朱印帳テーマなど）を取得
   const currentSettings = {
     geminiApiKey: getGeminiApiKey(),
     geminiModel: getGeminiModel(),
     bookTheme: localStorage.getItem('goshuin_book_theme') || '',
-    bookTitle: localStorage.getItem('goshuin_book_title') || ''
+    bookTitle: localStorage.getItem('goshuin_book_title') || '',
+    apiKeyUpdatedAt: localStorage.getItem('goshuin_gemini_api_key_updated_at') || '',
+    settingsUpdatedAt: localStorage.getItem('goshuin_settings_updated_at') || ''
   };
 
   const visitsMap = cloudData.visitsMap || {};
@@ -544,23 +552,28 @@ async function runSingleCoupleSync(customPasscode = null) {
   const favoritesMap = cloudData.favoritesMap || {};
   const deletedFavoritesMap = cloudData.deletedFavoritesMap || {};
 
-  // 3b. この端末で行われたお気に入り削除（オフライン時含む）をクラウド側へ確実に反映
-  for (const [delSpotId, delIso] of Object.entries(pendingDeletedFavsSnapshot)) {
-    if (!delSpotId || !delIso) continue;
-    const prevDelIso = deletedFavoritesMap[delSpotId] || '';
-    if (!prevDelIso || delIso > prevDelIso) {
-      deletedFavoritesMap[delSpotId] = delIso;
-    }
-    const cloudFav = favoritesMap[delSpotId];
-    if (cloudFav) {
-      const cloudTime = cloudFav.updatedAt || cloudFav.createdAt || '';
-      if (!cloudTime || delIso >= cloudTime) {
-        delete favoritesMap[delSpotId];
+  // 3b. この端末で行われた削除（御朱印・実物御朱印帳・お気に入り、オフライン時含む）をクラウド側へ確実に反映
+  const applyPendingDeletes = (pendingSnapshot, targetDataMap, targetDeletedMap, createdField) => {
+    for (const [delId, delIso] of Object.entries(pendingSnapshot)) {
+      if (!delId || !delIso) continue;
+      const prevDelIso = targetDeletedMap[delId] || '';
+      if (!prevDelIso || delIso > prevDelIso) {
+        targetDeletedMap[delId] = delIso;
+      }
+      const cloudItem = targetDataMap[delId];
+      if (cloudItem) {
+        const cloudTime = cloudItem.updatedAt || cloudItem[createdField] || '';
+        if (!cloudTime || delIso >= cloudTime) {
+          delete targetDataMap[delId];
+        }
       }
     }
-  }
+  };
+  applyPendingDeletes(pendingDeletedVisitsSnapshot, visitsMap, deletedMap, 'visitedAt');
+  applyPendingDeletes(pendingDeletedBooksSnapshot, booksMap, deletedBooksMap, 'createdAt');
+  applyPendingDeletes(pendingDeletedFavsSnapshot, favoritesMap, deletedFavoritesMap, 'createdAt');
 
-  // 4. 御朱印記録（visits）の双方向マージ
+  // 4. 御朱印記録（visits）の双方向マージ（明示的な写真削除を尊重＆片側のみ写真追加の消失防止）
   for (const clientRec of localVisits) {
     if (!clientRec || !clientRec.spotId) continue;
     const clientTime = clientRec.updatedAt || clientRec.visitedAt || '';
@@ -581,15 +594,37 @@ async function runSingleCoupleSync(customPasscode = null) {
     } else {
       const cloudTime = existingRec.updatedAt || existingRec.visitedAt || '';
       if (clientTime >= cloudTime) {
+        const photoRemovedLocally =
+          !clientRec.photoDataUrl &&
+          Boolean(clientRec.photoDeletedAt) &&
+          clientRec.photoDeletedAt >= cloudTime;
+        const mergedPhoto = photoRemovedLocally
+          ? null
+          : clientRec.photoDataUrl || existingRec.photoDataUrl || null;
         visitsMap[clientRec.spotId] = {
           ...existingRec,
           ...clientRec,
-          photoDataUrl: clientRec.photoDataUrl || existingRec.photoDataUrl || null,
-          hasPhoto: Boolean(clientRec.photoDataUrl || existingRec.photoDataUrl),
-          aiSpotGuide: clientRec.aiSpotGuide || existingRec.aiSpotGuide || null,
-          aiPhotoAnalysis:
-            clientRec.aiPhotoAnalysis || existingRec.aiPhotoAnalysis || null
+          photoDataUrl: mergedPhoto,
+          hasPhoto: Boolean(mergedPhoto),
+          aiSpotGuide: clientRec.aiSpotGuide ?? existingRec.aiSpotGuide ?? null,
+          aiPhotoAnalysis: photoRemovedLocally
+            ? null
+            : clientRec.aiPhotoAnalysis ?? existingRec.aiPhotoAnalysis ?? null
         };
+      } else {
+        // クラウド側が新しい場合でも、ローカル側だけ写真を追加していた場合は消失させず救済
+        const photoRemovedInCloud =
+          !existingRec.photoDataUrl &&
+          Boolean(existingRec.photoDeletedAt) &&
+          existingRec.photoDeletedAt >= clientTime;
+        if (clientRec.photoDataUrl && !existingRec.photoDataUrl && !photoRemovedInCloud) {
+          visitsMap[clientRec.spotId] = {
+            ...existingRec,
+            photoDataUrl: clientRec.photoDataUrl,
+            hasPhoto: true,
+            aiPhotoAnalysis: existingRec.aiPhotoAnalysis || clientRec.aiPhotoAnalysis || null
+          };
+        }
       }
     }
   }
@@ -612,13 +647,13 @@ async function runSingleCoupleSync(customPasscode = null) {
     }
   }
 
-  // 6. お気に入り神社・お寺（favorites）の双方向マージ＋座標数値正規化
+  // 6. お気に入り神社・お寺（favorites）の双方向マージ＋安全な座標正規化（null/""→0防止）
   for (const fav of localFavorites) {
     if (!fav || !fav.spotId) continue;
     const normalizedFav = {
       ...fav,
-      lat: fav.lat !== undefined && fav.lat !== null ? Number(fav.lat) : undefined,
-      lng: fav.lng !== undefined && fav.lng !== null ? Number(fav.lng) : undefined
+      lat: toFiniteCoord(fav.lat),
+      lng: toFiniteCoord(fav.lng)
     };
     const t = normalizedFav.updatedAt || normalizedFav.createdAt || '';
     const delT = deletedFavoritesMap[normalizedFav.spotId] || '';
@@ -635,7 +670,7 @@ async function runSingleCoupleSync(customPasscode = null) {
     }
   }
 
-  // クラウドから届いたお気に入りも座標を数値正規化して地図から漏れないようにする
+  // クラウドから届いたお気に入りも座標を安全に正規化して地図から漏れないようにする
   for (const [favId, favObj] of Object.entries(favoritesMap)) {
     if (!favObj) continue;
     const delT = deletedFavoritesMap[favId] || '';
@@ -647,26 +682,41 @@ async function runSingleCoupleSync(customPasscode = null) {
     favoritesMap[favId] = {
       ...favObj,
       spotId: favObj.spotId || favId,
-      lat: favObj.lat !== undefined && favObj.lat !== null ? Number(favObj.lat) : undefined,
-      lng: favObj.lng !== undefined && favObj.lng !== null ? Number(favObj.lng) : undefined
+      lat: toFiniteCoord(favObj.lat),
+      lng: toFiniteCoord(favObj.lng)
     };
   }
 
-  // 7. 設定（APIキー等）のマージ
-  const mergedSettings = {
-    ...(cloudData.settings || {})
-  };
-  if (currentSettings.geminiApiKey && currentSettings.geminiApiKey.trim()) {
+  // 7. 設定（APIキー・モデル・表紙テーマ・タイトル）のタイムスタンプ考慮マージ
+  const cloudSettings = cloudData.settings || {};
+  const mergedSettings = { ...cloudSettings };
+
+  const localKeyTime = currentSettings.apiKeyUpdatedAt || '';
+  const cloudKeyTime = cloudSettings.apiKeyUpdatedAt || '';
+  if (localKeyTime && (!cloudKeyTime || localKeyTime >= cloudKeyTime)) {
+    mergedSettings.geminiApiKey = (currentSettings.geminiApiKey || '').trim();
+    mergedSettings.apiKeyUpdatedAt = localKeyTime;
+  } else if (!cloudSettings.geminiApiKey && currentSettings.geminiApiKey?.trim()) {
     mergedSettings.geminiApiKey = currentSettings.geminiApiKey.trim();
   }
-  if (currentSettings.geminiModel) {
-    mergedSettings.geminiModel = currentSettings.geminiModel;
-  }
-  if (currentSettings.bookTheme) {
-    mergedSettings.bookTheme = currentSettings.bookTheme;
-  }
-  if (currentSettings.bookTitle) {
-    mergedSettings.bookTitle = currentSettings.bookTitle;
+
+  const localSetTime = currentSettings.settingsUpdatedAt || '';
+  const cloudSetTime = cloudSettings.settingsUpdatedAt || '';
+  if (localSetTime && (!cloudSetTime || localSetTime >= cloudSetTime)) {
+    if (currentSettings.geminiModel) mergedSettings.geminiModel = currentSettings.geminiModel;
+    if (currentSettings.bookTheme) mergedSettings.bookTheme = currentSettings.bookTheme;
+    if (currentSettings.bookTitle) mergedSettings.bookTitle = currentSettings.bookTitle;
+    mergedSettings.settingsUpdatedAt = localSetTime;
+  } else {
+    if (!mergedSettings.geminiModel && currentSettings.geminiModel) {
+      mergedSettings.geminiModel = currentSettings.geminiModel;
+    }
+    if (!mergedSettings.bookTheme && currentSettings.bookTheme) {
+      mergedSettings.bookTheme = currentSettings.bookTheme;
+    }
+    if (!mergedSettings.bookTitle && currentSettings.bookTitle) {
+      mergedSettings.bookTitle = currentSettings.bookTitle;
+    }
   }
 
   const nextCloudData = {
@@ -680,24 +730,20 @@ async function runSingleCoupleSync(customPasscode = null) {
     updatedAt: new Date().toISOString()
   };
 
-  // 8. クラウド（Secret Gist ＆ リポジトリ暗号化ファイル）へAES-GCM 256bit暗号化保存
+  // 8. クラウドへAES-GCM 256bit暗号化保存
   await saveCloudVault(nextCloudData);
 
   // 8b. クラウド保存完了済みのローカル削除キューをクリア（保存中に新しく削除された分は残す）
-  const latestPendingDel = readPendingDeletedFavs();
-  let pendingChanged = false;
-  for (const [delSpotId, syncedIso] of Object.entries(pendingDeletedFavsSnapshot)) {
-    if (latestPendingDel[delSpotId] === syncedIso) {
-      delete latestPendingDel[delSpotId];
-      pendingChanged = true;
-    }
-  }
-  if (pendingChanged) {
-    writePendingDeletedFavs(latestPendingDel);
-  }
+  clearSyncedPendingDeletes(STORAGE_KEY_PENDING_DEL_VISITS, pendingDeletedVisitsSnapshot);
+  clearSyncedPendingDeletes(STORAGE_KEY_PENDING_DEL_BOOKS, pendingDeletedBooksSnapshot);
+  clearSyncedPendingDeletes(STORAGE_KEY_PENDING_DEL_FAVS, pendingDeletedFavsSnapshot);
 
-  // 9〜10. 同期通信（数秒かかる）の間にユーザーが新しく保存したメモ・写真・お気に入りを
-  // 古いスナップショットで絶対に上書き消滅させないよう、直前のローカルDBとタイムスタンプ比較してから反映する
+  // 同期完了直前の未送信削除キューを再読込（同期通信中に新しく削除されたIDの復活を完全防止）
+  const latestPendingDelVisits = readPendingDeletedMap(STORAGE_KEY_PENDING_DEL_VISITS);
+  const latestPendingDelBooks = readPendingDeletedMap(STORAGE_KEY_PENDING_DEL_BOOKS);
+  const latestPendingDelFavs = readPendingDeletedMap(STORAGE_KEY_PENDING_DEL_FAVS);
+
+  // 9〜10. 同期通信の間にユーザーが新しく保存・削除したデータを絶対に上書き・復活させない
   const latestLocalVisits = await db.visits.toArray();
   const latestLocalVisitMap = new Map(latestLocalVisits.map((v) => [v.spotId, v]));
   const latestLocalBooks = await db.books.toArray();
@@ -705,7 +751,10 @@ async function runSingleCoupleSync(customPasscode = null) {
   const latestLocalFavs = await db.favorites.toArray();
   const latestLocalFavMap = new Map(latestLocalFavs.map((f) => [f.spotId, f]));
 
-  let localMutatedDuringSync = false;
+  let localMutatedDuringSync =
+    Object.keys(latestPendingDelVisits).length > 0 ||
+    Object.keys(latestPendingDelBooks).length > 0 ||
+    Object.keys(latestPendingDelFavs).length > 0;
 
   // 9. クラウド側で削除済みのIDをローカルから削除（同期中に新しく再登録・更新されたレコードは保護）
   const safeDeleteVisitIds = Object.entries(deletedMap)
@@ -759,9 +808,13 @@ async function runSingleCoupleSync(customPasscode = null) {
     await db.favorites.bulkDelete(safeDeleteFavoriteIds);
   }
 
-  // 10. 統合済みのデータをローカルIndexedDBへ反映（同期中にローカルで更新された新しいデータは上書きしない）
+  // 10. 統合済みのデータをローカルIndexedDBへ反映（同期中にローカルで削除または更新されたデータは絶対に上書き・復活させない）
   const mergedVisitsList = Object.values(visitsMap);
   const safeVisitsToPut = mergedVisitsList.filter((syncedRec) => {
+    if (latestPendingDelVisits[syncedRec.spotId]) {
+      localMutatedDuringSync = true;
+      return false;
+    }
     const latest = latestLocalVisitMap.get(syncedRec.spotId);
     if (!latest) return true;
     const latestTime = latest.updatedAt || latest.visitedAt || '';
@@ -778,6 +831,10 @@ async function runSingleCoupleSync(customPasscode = null) {
 
   const mergedBooksList = Object.values(booksMap);
   const safeBooksToPut = mergedBooksList.filter((syncedBook) => {
+    if (latestPendingDelBooks[syncedBook.id]) {
+      localMutatedDuringSync = true;
+      return false;
+    }
     const latest = latestLocalBookMap.get(syncedBook.id);
     if (!latest) return true;
     const latestTime = latest.updatedAt || latest.createdAt || '';
@@ -794,6 +851,10 @@ async function runSingleCoupleSync(customPasscode = null) {
 
   const mergedFavoritesList = Object.values(favoritesMap);
   const safeFavoritesToPut = mergedFavoritesList.filter((syncedFav) => {
+    if (latestPendingDelFavs[syncedFav.spotId]) {
+      localMutatedDuringSync = true;
+      return false;
+    }
     const latest = latestLocalFavMap.get(syncedFav.spotId);
     if (!latest) return true;
     const latestTime = latest.updatedAt || latest.createdAt || '';
@@ -808,17 +869,29 @@ async function runSingleCoupleSync(customPasscode = null) {
     await db.favorites.bulkPut(safeFavoritesToPut);
   }
 
-  // 同期中にユーザーが新しいメモ等を保存していた場合、そのまま次回の同期を自動予約してクラウドにも確実に反映する
+  // 同期中にユーザーが新しいメモ保存や削除を行っていた場合、そのまま次回の同期を自動予約してクラウドにも確実に反映する
   if (localMutatedDuringSync) {
     pendingRerunAfterActive = true;
   }
 
-  // 11. クラウド側にGemini APIキーがあり、このスマホにまだ未設定なら自動で引き継ぐ
-  if (mergedSettings.geminiApiKey && !getGeminiApiKey()) {
+  // 11. クラウド側設定をこのスマホへ反映（APIキー更新・削除、モデル、表紙テーマ・タイトル）
+  if (mergedSettings.apiKeyUpdatedAt && (!localKeyTime || mergedSettings.apiKeyUpdatedAt > localKeyTime)) {
+    setGeminiApiKey(mergedSettings.geminiApiKey || '');
+    localStorage.setItem('goshuin_gemini_api_key_updated_at', mergedSettings.apiKeyUpdatedAt);
+  } else if (mergedSettings.geminiApiKey && !getGeminiApiKey() && !localKeyTime) {
     setGeminiApiKey(mergedSettings.geminiApiKey);
   }
   if (mergedSettings.geminiModel) {
     setGeminiModel(mergedSettings.geminiModel);
+  }
+  if (mergedSettings.bookTheme) {
+    localStorage.setItem('goshuin_book_theme', mergedSettings.bookTheme);
+  }
+  if (mergedSettings.bookTitle) {
+    localStorage.setItem('goshuin_book_title', mergedSettings.bookTitle);
+  }
+  if (mergedSettings.settingsUpdatedAt) {
+    localStorage.setItem('goshuin_settings_updated_at', mergedSettings.settingsUpdatedAt);
   }
 
   // 12. 合言葉と最終同期時刻を保存

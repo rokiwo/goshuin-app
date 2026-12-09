@@ -23,8 +23,10 @@ import {
   groupVisitsByCustomGroup,
   assignVisitsToGroup,
   getAllCustomGroupNames,
-  reorderVisitsInGroup
+  reorderVisitsInGroup,
+  suggestGroupNameForSpot
 } from '../db/database.js';
+import { useBackHandler } from '../contexts/BackHandlerContext.jsx';
 
 /**
  * 巡拝グループ（例: 生田裔神八社めぐり一宮〜八宮、七福神、霊場めぐり等）
@@ -117,6 +119,13 @@ export default function AlbumCustomGroupView({
     setIsModalOpen(true);
   };
 
+  useBackHandler({
+    id: 'album-custom-group-modal',
+    isOpen: isModalOpen,
+    onBack: () => setIsModalOpen(false),
+    priority: 18
+  });
+
   // 御朱印の選択トグル
   const handleToggleSpotSelection = (spotId) => {
     setSelectedSpotIds((prev) =>
@@ -124,7 +133,7 @@ export default function AlbumCustomGroupView({
     );
   };
 
-  // グループへの一括割り当て保存
+  // グループへの一括割り当て保存（チェックを外された既存メンバーの解除にも対応）
   const handleSaveGroupAssignment = async (e) => {
     e.preventDefault();
     const cleanGroup = modalGroupName.trim();
@@ -133,10 +142,23 @@ export default function AlbumCustomGroupView({
       return;
     }
 
+    const currentMemberIds = records
+      .filter((r) => (r.groupName || '').trim() === cleanGroup)
+      .map((r) => r.spotId);
+    const removedMemberIds = currentMemberIds.filter((id) => !selectedSpotIds.includes(id));
+
+    if (selectedSpotIds.length === 0 && removedMemberIds.length === 0) {
+      alert('グループに登録する御朱印を1件以上選択してください。');
+      return;
+    }
+
     try {
       setIsSaving(true);
       if (selectedSpotIds.length > 0) {
         await assignVisitsToGroup(selectedSpotIds, cleanGroup);
+      }
+      if (removedMemberIds.length > 0) {
+        await assignVisitsToGroup(removedMemberIds, '');
       }
       setIsModalOpen(false);
       setModalGroupName('');
@@ -154,6 +176,10 @@ export default function AlbumCustomGroupView({
     await assignVisitsToGroup([spotId], '');
   };
 
+  const namedGroupCount = customGroups.filter(
+    (g) => g.groupName !== 'その他の御朱印（グループ未設定）'
+  ).length;
+
   return (
     <div className="space-y-4 pb-8 animate-fade-in">
       {/* 検索バー ＆ 操作ヘッダー */}
@@ -162,7 +188,7 @@ export default function AlbumCustomGroupView({
           <div>
             <p className="text-xs font-serif font-bold text-sumi flex items-center gap-1.5">
               <Award className="w-3.5 h-3.5 text-shuiro" />
-              <span>巡拝グループ鑑賞（{customGroups.length} グループ）</span>
+              <span>巡拝グループ鑑賞（{namedGroupCount} グループ）</span>
             </p>
             <p className="text-[10px] text-sumi-muted">
               八社めぐり・七福神などをまとめて進捗鑑賞
@@ -508,7 +534,7 @@ export default function AlbumCustomGroupView({
                                 type="button"
                                 onClick={() => {
                                   setSelectedSpotIds([record.spotId]);
-                                  setModalGroupName('生田裔神八社めぐり（一宮〜八宮）');
+                                  setModalGroupName(suggestGroupNameForSpot(record.name) || '');
                                   setIsModalOpen(true);
                                 }}
                                 className="w-full py-1 rounded bg-kin/20 hover:bg-kin/30 text-sumi text-[9px] font-serif font-bold flex items-center justify-center gap-0.5"

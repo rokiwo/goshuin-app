@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import GoshuinSampleGraphic from './GoshuinSampleGraphic.jsx';
 import GoshuinPhotoLightbox from './GoshuinPhotoLightbox.jsx';
+import { useBackHandler } from '../contexts/BackHandlerContext.jsx';
 
 /**
  * 表紙をタップした時に起動する2大特別鑑賞モード：
@@ -39,14 +40,48 @@ export default function GoshuinShowcaseModal({
   const [wideSpotMap, setWideSpotMap] = useState({});
   const [burstKey, setBurstKey] = useState(0);
 
-  // スワイプ検知用座標
+  // スワイプ検知用座標・表紙アニメタイマー管理
   const touchStartX = useRef(null);
+  const coverTimerRef = useRef(null);
+
+  // ライトボックス・天空フォーカスカードの戻るボタン対応（親の showcase-mode priority: 25 より高く設定）
+  useBackHandler({
+    id: 'showcase-sky-focus',
+    isOpen: Boolean(isOpen && focusedSkyRecord),
+    onBack: () => setFocusedSkyRecord(null),
+    priority: 28
+  });
+
+  useBackHandler({
+    id: 'showcase-photo-lightbox',
+    isOpen: Boolean(isOpen && lightboxRecord),
+    onBack: () => setLightboxRecord(null),
+    priority: 30
+  });
+
+  // 同期や削除で visitedList 件数が減ったときに pageIndex が範囲外にならないよう補正
+  useEffect(() => {
+    if (visitedList.length === 0) {
+      setPageIndex(0);
+    } else if (pageIndex >= visitedList.length) {
+      setPageIndex(visitedList.length - 1);
+    }
+  }, [visitedList.length, pageIndex]);
+
+  useEffect(() => {
+    return () => {
+      if (coverTimerRef.current) {
+        clearTimeout(coverTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
       setPageIndex(0);
       setFocusedSkyRecord(null);
+      setLightboxRecord(null);
       setBurstKey((k) => k + 1);
 
       // 起動時に金箔と桜色の紙吹雪をふわっと舞わせる
@@ -57,12 +92,17 @@ export default function GoshuinShowcaseModal({
         colors: ['#c5a059', '#e88b9c', '#fcfaf2', '#c93a40']
       });
 
+      if (coverTimerRef.current) {
+        clearTimeout(coverTimerRef.current);
+      }
       if (initialMode === 'book3d') {
         setIsOpeningCover(true);
-        const timer = setTimeout(() => {
+        coverTimerRef.current = setTimeout(() => {
           setIsOpeningCover(false);
         }, 700);
-        return () => clearTimeout(timer);
+        return () => {
+          if (coverTimerRef.current) clearTimeout(coverTimerRef.current);
+        };
       } else {
         setIsOpeningCover(false);
       }
@@ -72,7 +112,8 @@ export default function GoshuinShowcaseModal({
   if (!isOpen) return null;
 
   const totalPages = visitedList.length;
-  const currentRecord = visitedList[pageIndex] || null;
+  const safePageIndex = totalPages > 0 ? Math.min(pageIndex, totalPages - 1) : 0;
+  const currentRecord = visitedList[safePageIndex] || null;
   const isCurrentWide = currentRecord
     ? Boolean(wideSpotMap[currentRecord.spotId])
     : false;
@@ -133,8 +174,9 @@ export default function GoshuinShowcaseModal({
         colors: ['#c5a059', '#fcfaf2', '#c93a40']
       });
     } else {
+      if (coverTimerRef.current) clearTimeout(coverTimerRef.current);
       setIsOpeningCover(true);
-      setTimeout(() => setIsOpeningCover(false), 680);
+      coverTimerRef.current = setTimeout(() => setIsOpeningCover(false), 680);
     }
   };
 
@@ -211,9 +253,20 @@ export default function GoshuinShowcaseModal({
           )}
 
           {/* 開かれた御朱印帳の本紙ページ */}
-          {currentRecord && (
+          {!currentRecord ? (
+            <div className="w-full max-w-[365px] jabara-card rounded-3xl p-8 border-2 border-kin text-center space-y-2">
+              <p className="font-serif font-bold text-sm text-sumi">表示できる御朱印がありません</p>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-xl bg-shuiro text-washi text-xs font-serif font-bold"
+              >
+                御朱印帳に戻る
+              </button>
+            </div>
+          ) : (
             <div
-              key={`${currentRecord.spotId}-${pageIndex}`}
+              key={`${currentRecord.spotId}-${safePageIndex}`}
               className={`w-full max-w-[365px] jabara-fold-left gold-corner-frame rounded-3xl p-5 border-2 border-kin shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col justify-between min-h-[470px] max-h-[74vh] ${
                 flipDirection === 'next' ? 'animate-page-next' : 'animate-page-prev'
               }`}
@@ -222,7 +275,7 @@ export default function GoshuinShowcaseModal({
               <div className="flex items-center justify-between border-b border-kin/40 pb-2.5">
                 <div className="flex items-center gap-2">
                   <span className="px-2.5 py-0.5 rounded-full bg-sumi text-kin font-serif font-bold text-xs">
-                    第 {pageIndex + 1} 頁 / 全 {totalPages} 頁
+                    第 {safePageIndex + 1} 頁 / 全 {totalPages} 頁
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded-full text-[10px] font-bold text-washi ${
@@ -298,9 +351,9 @@ export default function GoshuinShowcaseModal({
                       <GoshuinSampleGraphic
                         sample={
                           currentRecord.sampleGoshuin?.[0] || {
-                            calligraphy: currentRecord.name.slice(0, 4),
+                            calligraphy: (currentRecord.name || '御朱印').slice(0, 4),
                             subText: currentRecord.visitedDate || '奉拝',
-                            stampText: `${currentRecord.name.slice(0, 3)}印`
+                            stampText: `${(currentRecord.name || '奉拝').slice(0, 3)}印`
                           }
                         }
                         spotType={currentRecord.type}
@@ -409,9 +462,9 @@ export default function GoshuinShowcaseModal({
               const delayMs = Math.min(idx * 65, 900);
               const isWide = Boolean(wideSpotMap[record.spotId]);
               const firstSample = record.sampleGoshuin?.[0] || {
-                calligraphy: record.name.slice(0, 4),
+                calligraphy: (record.name || '御朱印').slice(0, 4),
                 subText: record.visitedDate || '奉拝',
-                stampText: `${record.name.slice(0, 3)}印`
+                stampText: `${(record.name || '奉拝').slice(0, 3)}印`
               };
 
               return (
@@ -523,9 +576,9 @@ export default function GoshuinShowcaseModal({
                     <GoshuinSampleGraphic
                       sample={
                         focusedSkyRecord.sampleGoshuin?.[0] || {
-                          calligraphy: focusedSkyRecord.name.slice(0, 4),
+                          calligraphy: (focusedSkyRecord.name || '御朱印').slice(0, 4),
                           subText: focusedSkyRecord.visitedDate || '奉拝',
-                          stampText: `${focusedSkyRecord.name.slice(0, 3)}印`
+                          stampText: `${(focusedSkyRecord.name || '奉拝').slice(0, 3)}印`
                         }
                       }
                       spotType={focusedSkyRecord.type}

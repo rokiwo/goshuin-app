@@ -217,8 +217,19 @@ export default function AlbumView({
   // ★表紙タップで起動する特別鑑賞モード（'book3d' | 'skywall' | null）
   const [showcaseMode, setShowcaseMode] = useState(null);
 
+  const isFirstThemeRenderRef = React.useRef(true);
+
   useEffect(() => {
     localStorage.setItem('goshuin_book_theme', themeId);
+    if (isFirstThemeRenderRef.current) {
+      isFirstThemeRenderRef.current = false;
+    } else {
+      try {
+        localStorage.setItem('goshuin_settings_updated_at', new Date().toISOString());
+      } catch {
+        // ignore storage errors
+      }
+    }
   }, [themeId]);
 
   useEffect(() => {
@@ -257,9 +268,19 @@ export default function AlbumView({
   useBackHandler({
     id: 'album-book-modal',
     isOpen: isBookModalOpen,
-    onBack: () => setIsBookModalOpen(false),
+    onBack: () => {
+      setIsBookModalOpen(false);
+      setEditingBook(null);
+    },
     priority: 15
   });
+
+  // 同期等で選択中の実物御朱印帳が削除された場合は自動で「全体の御朱印帳」に戻す
+  useEffect(() => {
+    if (selectedBookId !== 'all' && !books.some((b) => b.id === selectedBookId)) {
+      setSelectedBookId('all');
+    }
+  }, [selectedBookId, books]);
 
   const currentTheme =
     COVER_THEMES.find((t) => t.id === themeId) || COVER_THEMES[0];
@@ -298,7 +319,9 @@ export default function AlbumView({
   const prefectureStats = React.useMemo(() => {
     const counts = {};
     for (const r of visitedList) {
-      const pref = r.prefecture || extractPrefectureFromSpot(r);
+      const validRawPref =
+        r.prefecture && ALL_PREFECTURES.includes(r.prefecture) ? r.prefecture : '';
+      const pref = validRawPref || extractPrefectureFromSpot(r);
       if (pref && pref !== '未分類') {
         counts[pref] = (counts[pref] || 0) + 1;
       }
@@ -313,12 +336,24 @@ export default function AlbumView({
     };
   }, [visitedList]);
 
+  // 冊切替・削除等で選択中の都道府県が0件になった場合は自動で「全国」に戻す
+  useEffect(() => {
+    if (
+      selectedPrefFilter !== 'ALL' &&
+      !prefectureStats.list.some((ps) => ps.prefecture === selectedPrefFilter)
+    ) {
+      setSelectedPrefFilter('ALL');
+    }
+  }, [selectedPrefFilter, prefectureStats.list]);
+
   const filteredList = visitedList.filter((item) => {
     if (tabFilter === 'photo' && !item.photoDataUrl) return false;
     if (tabFilter === 'shrine' && item.type !== 'shrine') return false;
     if (tabFilter === 'temple' && item.type !== 'temple') return false;
     if (selectedPrefFilter !== 'ALL') {
-      const pref = item.prefecture || extractPrefectureFromSpot(item);
+      const validRawPref =
+        item.prefecture && ALL_PREFECTURES.includes(item.prefecture) ? item.prefecture : '';
+      const pref = validRawPref || extractPrefectureFromSpot(item);
       if (pref !== selectedPrefFilter) return false;
     }
     const q = searchText.trim().toLowerCase();
@@ -329,19 +364,23 @@ export default function AlbumView({
     return true;
   });
 
+  // 2枚目以降の御朱印でも placeId（社寺本体ID）に正規化して詳細シートを開き、初期選択タブとして record.spotId を渡す
   const handleCardClick = (record) => {
-    const matchedSpot = allSpots.find((s) => s.id === record.spotId) || {
-      id: record.spotId,
-      name: record.name,
-      type: record.type,
-      denomination: record.denomination,
-      address: record.address,
-      lat: record.lat,
-      lng: record.lng,
-      description: 'マイ御朱印帳に保存された参拝記録です。',
-      sampleGoshuin: record.sampleGoshuin || []
-    };
-    onOpenSpotDetail(matchedSpot);
+    const placeId = record.placeId || record.spotId;
+    const matchedSpot =
+      allSpots.find((s) => s.id === placeId) ||
+      allSpots.find((s) => s.id === record.spotId) || {
+        id: placeId,
+        name: record.name || '名称未設定',
+        type: record.type || 'shrine',
+        denomination: record.denomination || '',
+        address: record.address || '',
+        lat: record.lat,
+        lng: record.lng,
+        description: 'マイ御朱印帳に保存された参拝記録です。',
+        sampleGoshuin: record.sampleGoshuin || []
+      };
+    onOpenSpotDetail(matchedSpot, record.spotId);
   };
 
   // 画像ロード時に横長（見開き御朱印）かどうかを自動判定
@@ -386,6 +425,11 @@ export default function AlbumView({
     const clean = newTitle.trim() || 'わたしの御朱印帖';
     setBookTitle(clean);
     localStorage.setItem('goshuin_book_title', clean);
+    try {
+      localStorage.setItem('goshuin_settings_updated_at', new Date().toISOString());
+    } catch {
+      // ignore storage errors
+    }
     setIsEditingTitle(false);
   };
 
@@ -426,12 +470,12 @@ export default function AlbumView({
             <BookOpen className="w-3.5 h-3.5" />
             <span>全体の御朱印帳</span>
             <span className="px-1.5 py-0.2 rounded-full bg-kin text-sumi text-[10px] font-sans font-black">
-              {visitRecords.length}
+              {visitRecords.filter((r) => r && r.visited).length}
             </span>
           </button>
 
           {books.map((b) => {
-            const count = visitRecords.filter((r) => r.bookId === b.id).length;
+            const count = visitRecords.filter((r) => r && r.visited && r.bookId === b.id).length;
             const isSelected = selectedBookId === b.id;
             return (
               <button
@@ -503,7 +547,7 @@ export default function AlbumView({
               </button>
               <button
                 type="button"
-                onClick={onOpenAddPastModal}
+                onClick={() => onOpenAddPastModal(activeBook.id)}
                 className="px-2 py-1.5 rounded-xl bg-shuiro text-washi border border-kin text-[11px] font-serif font-bold flex items-center justify-center gap-1 shadow active:scale-95 transition whitespace-nowrap"
               >
                 <PlusCircle className="w-3 h-3 shrink-0" />
@@ -520,6 +564,9 @@ export default function AlbumView({
                 if (activeBook.coverPhoto) {
                   setLightboxRecord({
                     spotId: activeBook.id,
+                    bookId: activeBook.id,
+                    isBookCover: true,
+                    coverSide: 'cover',
                     name: `${activeBook.name}（表紙）`,
                     photoDataUrl: activeBook.coverPhoto,
                     visitedDate: activeBook.startedDate,
@@ -557,6 +604,9 @@ export default function AlbumView({
                 if (activeBook.backPhoto) {
                   setLightboxRecord({
                     spotId: `${activeBook.id}-back`,
+                    bookId: activeBook.id,
+                    isBookCover: true,
+                    coverSide: 'back',
                     name: `${activeBook.name}（裏表紙）`,
                     photoDataUrl: activeBook.backPhoto,
                     visitedDate: activeBook.startedDate,
@@ -1041,28 +1091,46 @@ export default function AlbumView({
           records={visitedList}
           onSelectRecord={handleCardClick}
           onFilterByPrefecture={(pref) => {
+            setSearchText('');
+            setTabFilter('all');
             setSelectedPrefFilter(pref);
             setDisplayStyle('timeline');
           }}
         />
       ) : filteredList.length === 0 ? (
         <div className="jabara-card gold-corner-frame rounded-3xl p-8 text-center space-y-3 my-3">
-          {searchText.trim() || selectedPrefFilter !== 'ALL' ? (
+          {searchText.trim() || selectedPrefFilter !== 'ALL' || tabFilter !== 'all' || selectedBookId !== 'all' ? (
             <>
               <p className="font-serif font-black text-sm text-sumi">
-                条件に一致する御朱印が見つかりませんでした
+                {selectedBookId !== 'all' && visitedList.length === 0
+                  ? 'この御朱印帳にはまだ御朱印が振り分けられていません'
+                  : '条件に一致する御朱印が見つかりませんでした'}
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchText('');
-                  setSelectedPrefFilter('ALL');
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-sumi text-kin font-serif font-bold text-xs shadow active:scale-95 transition"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>検索・都道府県絞込をクリア</span>
-              </button>
+              <div className="flex flex-wrap justify-center gap-2">
+                {selectedBookId !== 'all' && visitedList.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsAssignModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-shuiro text-washi font-serif font-bold text-xs shadow active:scale-95 transition"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>登録済みの御朱印をこの冊へ振り分ける</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchText('');
+                      setSelectedPrefFilter('ALL');
+                      setTabFilter('all');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-sumi text-kin font-serif font-bold text-xs shadow active:scale-95 transition"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>検索・絞り込みをクリア</span>
+                  </button>
+                )}
+              </div>
             </>
           ) : (
             <>
@@ -1573,7 +1641,7 @@ export default function AlbumView({
         isOpen={isAssignModalOpen}
         onClose={() => setIsAssignModalOpen(false)}
         activeBook={activeBook}
-        allVisits={visitRecords}
+        allVisits={visitRecords.filter((r) => r && r.visited)}
       />
     </div>
   );

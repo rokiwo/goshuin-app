@@ -38,11 +38,18 @@
       })();
 
       (function () {
-        var APP_BUILD_VERSION = '2026.12.08.v28';
+        var APP_BUILD_VERSION = '2026.12.09.v29';
         try {
           var prevVer = localStorage.getItem('goshuin_app_build_ver');
-          if (prevVer !== APP_BUILD_VERSION) {
+          // 初回アクセス時は不要なリロードを行わずバージョン記録のみ（オフライン白画面・初回二重ロード防止）
+          if (!prevVer) {
             localStorage.setItem('goshuin_app_build_ver', APP_BUILD_VERSION);
+            return;
+          }
+          var alreadyReloaded = sessionStorage.getItem('goshuin_ver_reloaded') === APP_BUILD_VERSION;
+          if (prevVer !== APP_BUILD_VERSION && navigator.onLine !== false && !alreadyReloaded) {
+            localStorage.setItem('goshuin_app_build_ver', APP_BUILD_VERSION);
+            sessionStorage.setItem('goshuin_ver_reloaded', APP_BUILD_VERSION);
             if ('serviceWorker' in navigator) {
               navigator.serviceWorker.getRegistrations().then(function (regs) {
                 var promises = regs.map(function (r) {

@@ -66,6 +66,8 @@ import { emitToast } from '../utils/toast.js';
  */
 export default function SpotBottomSheet({
   spot,
+  initialEntryId = '',
+  closeActionRef = null,
   userLocation = null,
   visitRecord,
   favoriteRecord = null,
@@ -87,13 +89,28 @@ export default function SpotBottomSheet({
     return list;
   }, [allVisits, spot?.id, visitRecord]);
 
-  // 現在選択されている御朱印のエントリーID
+  // 現在選択されている御朱印のエントリーID（御朱印帳から2枚目以降を開いた際も initialEntryId を維持）
   const [selectedEntryId, setSelectedEntryId] = useState(
-    () => visitRecord?.spotId || spot?.id || ''
+    () => initialEntryId || visitRecord?.spotId || spot?.id || ''
   );
+  const pendingNewEntryIdRef = useRef('');
+
+  useEffect(() => {
+    if (initialEntryId) {
+      setSelectedEntryId(initialEntryId);
+    }
+  }, [initialEntryId]);
 
   useEffect(() => {
     if (placeVisits.length > 0) {
+      if (pendingNewEntryIdRef.current) {
+        const foundPending = placeVisits.find((v) => v.spotId === pendingNewEntryIdRef.current);
+        if (foundPending) {
+          pendingNewEntryIdRef.current = '';
+          setSelectedEntryId(foundPending.spotId);
+        }
+        return;
+      }
       const exists = placeVisits.find((v) => v.spotId === selectedEntryId);
       if (!exists) {
         setSelectedEntryId(placeVisits[0].spotId);
@@ -101,7 +118,7 @@ export default function SpotBottomSheet({
     } else {
       setSelectedEntryId(spot?.id || '');
     }
-  }, [spot?.id, placeVisits]);
+  }, [spot?.id, placeVisits, selectedEntryId]);
 
   // 現在表示中の御朱印レコード
   const activeRecord =
@@ -114,10 +131,13 @@ export default function SpotBottomSheet({
   const isMemoDirtyRef = useRef(false);
   const memoTextRef = useRef('');
   memoTextRef.current = memoText;
+  const lastSavedMemoRef = useRef('');
   const [favMemoText, setFavMemoText] = useState('');
+  const isFavMemoDirtyRef = useRef(false);
   const [isSavingFavMemo, setIsSavingFavMemo] = useState(false);
   const [visitedDateText, setVisitedDateText] = useState('');
   const [groupNameText, setGroupNameText] = useState('');
+  const isGroupDirtyRef = useRef(false);
   const [selectedBookId, setSelectedBookId] = useState('');
   const [isSavingMemo, setIsSavingMemo] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -148,7 +168,10 @@ export default function SpotBottomSheet({
   // 対象レコード（spotId）が切り替わったときにフォーム全体を初期化
   useEffect(() => {
     isMemoDirtyRef.current = false;
-    setMemoText(activeRecord?.memo || '');
+    isGroupDirtyRef.current = false;
+    const initMemo = activeRecord?.memo || '';
+    lastSavedMemoRef.current = initMemo.trim();
+    setMemoText(initMemo);
     setGroupNameText(activeRecord?.groupName || '');
     setSelectedBookId(activeRecord?.bookId || '');
     const todayStr = new Date().toLocaleDateString('ja-JP', {
@@ -164,12 +187,16 @@ export default function SpotBottomSheet({
   // 編集中でない場合のみ外部更新（同期等）のメモを反映（御朱印帳・グループ変更で入力中メモが巻き戻る不具合を防止）
   useEffect(() => {
     if (!isMemoDirtyRef.current) {
-      setMemoText(activeRecord?.memo || '');
+      const next = activeRecord?.memo || '';
+      lastSavedMemoRef.current = next.trim();
+      setMemoText(next);
     }
   }, [activeRecord?.memo]);
 
   useEffect(() => {
-    setGroupNameText(activeRecord?.groupName || '');
+    if (!isGroupDirtyRef.current) {
+      setGroupNameText(activeRecord?.groupName || '');
+    }
   }, [activeRecord?.groupName]);
 
   useEffect(() => {
@@ -183,7 +210,9 @@ export default function SpotBottomSheet({
   }, [activeRecord?.visitedDate]);
 
   useEffect(() => {
-    setFavMemoText(favoriteRecord?.memo || '');
+    if (!isFavMemoDirtyRef.current) {
+      setFavMemoText(favoriteRecord?.memo || '');
+    }
   }, [favoriteRecord?.spotId, favoriteRecord?.memo]);
 
   if (!spot) return null;
@@ -251,7 +280,10 @@ export default function SpotBottomSheet({
         groupName: groupNameText.trim()
       }
     );
+    pendingNewEntryIdRef.current = newEntryId;
     setSelectedEntryId(newEntryId);
+    isMemoDirtyRef.current = false;
+    lastSavedMemoRef.current = '';
     setMemoText('');
     setVisitedDateText(todayStr);
     setJustStamped(true);
@@ -356,17 +388,16 @@ export default function SpotBottomSheet({
     }
   };
 
-  // 参拝メモ・所属グループ・御朱印帳の保存
-  const handleSaveMemoAndMeta = async (customMemo, { silent = false } = {}) => {
+  // 参拝メモ・所属グループ・御朱印帳の保存（blur＋click等の二重保存・二重トーストを防止）
+  const handleSaveMemoAndMeta = async (customMemo, { silent = false, force = false } = {}) => {
     const targetText =
       typeof customMemo === 'string' ? customMemo.trim() : memoTextRef.current.trim();
-    const prevSavedMemo = (activeRecord?.memo || '').trim();
-    if (silent && targetText === prevSavedMemo) {
-      isMemoDirtyRef.current = false;
+    if (!force && targetText === lastSavedMemoRef.current && !isMemoDirtyRef.current) {
       return;
     }
     setIsSavingMemo(true);
     isMemoDirtyRef.current = false;
+    lastSavedMemoRef.current = targetText;
     const updated = await saveVisitRecord(currentSpotTarget, {
       visited: isVisited || Boolean(targetText) || Boolean(photoDataUrl),
       visitedDate: visitedDateText,
@@ -382,25 +413,33 @@ export default function SpotBottomSheet({
     if (onSaved) onSaved(updated);
   };
 
-  // シートを閉じる際に未保存の参拝メモがあれば自動保存してから閉じる
+  // シートを閉じる際に未保存の参拝メモ・行く前メモがあれば自動保存してから閉じる
   const handleCloseSheet = () => {
     if (isMemoDirtyRef.current) {
       const latestMemo = memoTextRef.current.trim();
-      const prevSavedMemo = (activeRecord?.memo || '').trim();
-      if (latestMemo !== prevSavedMemo) {
-        handleSaveMemoAndMeta(latestMemo, { silent: false }).catch(() => {});
+      if (latestMemo !== lastSavedMemoRef.current) {
+        handleSaveMemoAndMeta(latestMemo, { silent: false, force: true }).catch(() => {});
       }
+    }
+    if (isFavMemoDirtyRef.current && favoriteRecord) {
+      isFavMemoDirtyRef.current = false;
+      saveFavoriteSpot(spot, { memo: favMemoText.trim() }).catch(() => {});
     }
     onClose();
   };
+
+  if (closeActionRef) {
+    closeActionRef.current = handleCloseSheet;
+  }
 
   // お気に入り「行く前メモ」の保存（夫婦共有）
   const handleSaveFavMemo = async () => {
     if (!spot?.id) return;
     setIsSavingFavMemo(true);
+    isFavMemoDirtyRef.current = false;
     await saveFavoriteSpot(spot, { memo: favMemoText.trim() });
     setTimeout(() => setIsSavingFavMemo(false), 600);
-    emitToast('行く前メモを保存しました（共有中）');
+    emitToast('行く前メモを保存しました');
   };
 
   // Gemini AI機能1: 登録した御朱印写真の墨書・朱印をマルチモーダル解読
@@ -439,7 +478,7 @@ export default function SpotBottomSheet({
     }
   };
 
-  // Gemini AI機能2: この寺社でもらえる実際の御朱印情報・由緒・Web情報をGemini 3.8 Flash + Google検索で調査
+  // Gemini AI機能2: この寺社でもらえる実際の御朱印情報・由緒・Web情報を調査（選択中のエントリー currentSpotTarget へ保存）
   const handleGenerateSpotGuide = async () => {
     setAiError('');
     if (!getGeminiApiKey()) {
@@ -450,8 +489,9 @@ export default function SpotBottomSheet({
     try {
       setIsGeneratingGuide(true);
       const guide = await generateSpotAiGuide(spot);
-      const updated = await saveVisitRecord(spot, {
-        aiSpotGuide: guide
+      const updated = await saveVisitRecord(currentSpotTarget, {
+        aiSpotGuide: guide,
+        placeId: spot.id
       });
       if (onSaved) onSaved(updated);
     } catch (err) {
@@ -466,7 +506,9 @@ export default function SpotBottomSheet({
   };
 
   const samples = spot.sampleGoshuin || [];
-  const realGoshuinLinks = buildRealGoshuinLinks(spot);
+  const effectivePrefecture = favoriteRecord?.prefecture || '';
+  const areaKeywords = extractSpotAreaKeywords(spot, effectivePrefecture);
+  const realGoshuinLinks = buildRealGoshuinLinks(spot, effectivePrefecture);
 
   return (
     <div className="fixed inset-0 z-40 flex items-end justify-center bg-sumi/60 backdrop-blur-[2px] transition-opacity">
@@ -600,9 +642,14 @@ export default function SpotBottomSheet({
                 <input
                   type="text"
                   value={favMemoText}
-                  onChange={(e) => setFavMemoText(e.target.value)}
+                  onChange={(e) => {
+                    isFavMemoDirtyRef.current = true;
+                    setFavMemoText(e.target.value);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSaveFavMemo();
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                      handleSaveFavMemo();
+                    }
                   }}
                   placeholder="行く前メモ（例: 受付9-16時 / 駐車場無料 / 切り絵）"
                   className="flex-1 min-w-0 w-0 rounded-lg border border-amber-400/60 bg-washi px-2 py-1 text-[11px] text-sumi focus:outline-none focus:border-shuiro"
@@ -690,15 +737,17 @@ export default function SpotBottomSheet({
                 <Book className="w-4 h-4 text-shuiro shrink-0" />
                 <span>この社寺の御朱印 ({placeVisits.length}枚)</span>
               </span>
-              <button
-                type="button"
-                onClick={handleAddNewEntryForSameSpot}
-                className="px-2.5 py-1 rounded-xl bg-shuiro/10 hover:bg-shuiro/20 text-shuiro border border-shuiro/40 text-[10px] font-serif font-bold flex items-center gap-1 active:scale-95 transition whitespace-nowrap shrink-0"
-                title="同じ神社・お寺で別の御朱印（限定御朱印や別日付）を追加"
-              >
-                <PlusCircle className="w-3 h-3 text-shuiro" />
-                <span>別の御朱印を追加</span>
-              </button>
+              {placeVisits.filter((v) => v.visited).length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleAddNewEntryForSameSpot}
+                  className="px-2.5 py-1 rounded-xl bg-shuiro/10 hover:bg-shuiro/20 text-shuiro border border-shuiro/40 text-[10px] font-serif font-bold flex items-center gap-1 active:scale-95 transition whitespace-nowrap shrink-0"
+                  title="同じ神社・お寺で別の御朱印（限定御朱印や別日付）を追加"
+                >
+                  <PlusCircle className="w-3 h-3 text-shuiro" />
+                  <span>別の御朱印を追加</span>
+                </button>
+              )}
             </div>
 
             {placeVisits.length > 1 && (
@@ -710,7 +759,12 @@ export default function SpotBottomSheet({
                     <button
                       key={v.spotId}
                       type="button"
-                      onClick={() => setSelectedEntryId(v.spotId)}
+                      onClick={() => {
+                        if (isMemoDirtyRef.current && v.spotId !== selectedEntryId) {
+                          handleSaveMemoAndMeta(memoTextRef.current, { silent: true, force: true }).catch(() => {});
+                        }
+                        setSelectedEntryId(v.spotId);
+                      }}
                       className={`px-3 py-1 rounded-xl text-xs font-serif font-bold transition whitespace-nowrap flex items-center gap-1 ${
                         isCur
                           ? 'bg-shuiro text-washi shadow-sm'
@@ -963,16 +1017,29 @@ export default function SpotBottomSheet({
                 <input
                   type="text"
                   value={groupNameText}
-                  onChange={(e) => setGroupNameText(e.target.value)}
+                  onChange={(e) => {
+                    isGroupDirtyRef.current = true;
+                    setGroupNameText(e.target.value);
+                  }}
                   placeholder="例：生田裔神八社めぐり、七福神めぐり"
                   className="flex-1 min-w-0 w-0 rounded-xl border border-kin/40 bg-washi px-3 py-1.5 text-xs font-serif text-sumi focus:outline-none focus:border-shuiro"
                 />
                 <button
                   type="button"
                   onClick={() => {
+                    isGroupDirtyRef.current = false;
+                    const extra = isMemoDirtyRef.current ? { memo: memoTextRef.current.trim() } : {};
+                    if (isMemoDirtyRef.current) {
+                      isMemoDirtyRef.current = false;
+                      lastSavedMemoRef.current = memoTextRef.current.trim();
+                    }
                     saveVisitRecord(currentSpotTarget, {
-                      groupName: groupNameText.trim()
-                    }).then((u) => onSaved && onSaved(u));
+                      groupName: groupNameText.trim(),
+                      ...extra
+                    }).then((u) => {
+                      emitToast('巡拝グループを反映しました');
+                      if (onSaved) onSaved(u);
+                    });
                   }}
                   className="px-3 py-1 rounded-xl bg-sumi text-kin text-xs font-bold shrink-0"
                 >
@@ -1255,7 +1322,7 @@ export default function SpotBottomSheet({
               </span>
               <a
                 href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                  `${spot.name} ${spot.address}`
+                  `${spot.name} ${spot.address || ''}`.trim()
                 )}`}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -1266,7 +1333,7 @@ export default function SpotBottomSheet({
             </div>
           </div>
 
-          {/* 参拝メモ入力欄（入力後フォーカスアウト／閉じる時も自動保存） */}
+          {/* 参拝メモ入力欄（入力後フォーカスアウト／閉じる時も自動保存・IME対応・二重保存防止） */}
           <div className="space-y-2 pb-2">
             <label className="font-serif font-bold text-sm text-sumi flex items-center gap-1.5">
               <NotebookPen className="w-4 h-4 text-kin-dark" />
@@ -1286,9 +1353,9 @@ export default function SpotBottomSheet({
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur();
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     handleSaveMemoAndMeta(memoTextRef.current, { silent: false });
+                    e.currentTarget.blur();
                   }
                 }}
                 placeholder="例：明石海峡の景色が最高でした！限定御朱印を拝受"
@@ -1296,7 +1363,8 @@ export default function SpotBottomSheet({
               />
               <button
                 type="button"
-                onClick={() => handleSaveMemoAndMeta()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleSaveMemoAndMeta(memoTextRef.current, { silent: false, force: true })}
                 className="px-3.5 py-2 rounded-xl bg-sumi text-kin text-xs font-bold shrink-0 flex items-center gap-1 active:scale-95 transition"
               >
                 {isSavingMemo ? (

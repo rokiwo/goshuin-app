@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   X,
   Download,
@@ -38,6 +38,16 @@ export default function DataBackupModal({
 
   const fileInputRef = useRef(null);
 
+  useEffect(() => {
+    if (isOpen) {
+      setExportMessage('');
+      setImportMessage('');
+      setErrorMessage('');
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   // データ書き出し（エクスポート）
@@ -46,7 +56,9 @@ export default function DataBackupModal({
       setIsExporting(true);
       setErrorMessage('');
       const res = await exportGoshuinBackup();
-      setExportMessage(`『${res.fileName}』としてダウンロードしました！（御朱印: ${res.visitsCount}件 / 御朱印帳: ${res.booksCount}冊）`);
+      setExportMessage(
+        `『${res.fileName}』としてダウンロードしました！（御朱印: ${res.visitsCount}件 / 御朱印帳: ${res.booksCount}冊 / お気に入り: ${res.favoritesCount}件）`
+      );
     } catch (err) {
       console.error(err);
       setErrorMessage('データの書き出しに失敗しました: ' + (err.message || ''));
@@ -83,7 +95,9 @@ export default function DataBackupModal({
       setErrorMessage('');
       const text = await selectedFile.text();
       const res = await importGoshuinBackup(text, importMode);
-      setImportMessage(`データを復元しました！（御朱印: ${res.visitsCount}件 / 御朱印帳: ${res.booksCount}冊）`);
+      setImportMessage(
+        `データを復元しました！（御朱印: ${res.visitsCount}件 / 御朱印帳: ${res.booksCount}冊 / お気に入り: ${res.favoritesCount}件）`
+      );
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
       if (onImportSuccess) onImportSuccess(res);

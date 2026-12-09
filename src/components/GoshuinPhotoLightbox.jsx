@@ -9,7 +9,7 @@ import {
   Calendar,
   ChevronLeft
 } from 'lucide-react';
-import { saveVisitRecord, rotateBase64Image90 } from '../db/database.js';
+import { saveVisitRecord, saveGoshuinBook, rotateBase64Image90 } from '../db/database.js';
 import GoshuinSampleGraphic from './GoshuinSampleGraphic.jsx';
 
 /**
@@ -18,7 +18,7 @@ import GoshuinSampleGraphic from './GoshuinSampleGraphic.jsx';
  * - 縦向きで撮影されてしまった見開き御朱印をワンタップで「90°回転して横向き保存」する機能
  * - スマホを縦に持ったままでも画面いっぱいに見開き御朱印を大きく表示できる「横パノラマ全画面モード」
  */
-export default function GoshuinPhotoLightbox({ record, onClose }) {
+export default function GoshuinPhotoLightbox({ record, onClose, onUpdatedRecord }) {
   const [currentPhotoUrl, setCurrentPhotoUrl] = useState(
     record?.photoDataUrl || null
   );
@@ -27,6 +27,7 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
   const [isFullLandscapeView, setIsFullLandscapeView] = useState(false);
   const [isRotatingSave, setIsRotatingSave] = useState(false);
   const [isWideImage, setIsWideImage] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
 
   const dragStartRef = useRef(null);
 
@@ -35,21 +36,25 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
     setZoomScale(1);
     setPanOffset({ x: 0, y: 0 });
     setIsFullLandscapeView(false);
+    setIsWideImage(false);
+    setIsDragging(false);
   }, [record?.spotId, record?.photoDataUrl]);
 
   if (!record) return null;
 
   // ズーム段階の切り替え（1倍 -> 2倍 -> 2.8倍 -> 1倍）
   const handleToggleZoom = () => {
-    setZoomScale((prev) => {
-      if (prev === 1) return 2;
-      if (prev === 2) return 2.8;
+    if (zoomScale === 1) {
+      setZoomScale(2);
+    } else if (zoomScale === 2) {
+      setZoomScale(2.8);
+    } else {
+      setZoomScale(1);
       setPanOffset({ x: 0, y: 0 });
-      return 1;
-    });
+    }
   };
 
-  // 写真自体の向きを90度回転して御朱印帳に上書き保存（見開き御朱印が縦になっていた時用）
+  // 写真自体の向きを90度回転して上書き保存（実物御朱印帳の表紙・裏表紙時は books テーブルへ保存し偽参拝記録を作らない）
   const handleRotateAndSavePhoto = async () => {
     if (!currentPhotoUrl || isRotatingSave) return;
     setIsRotatingSave(true);
@@ -59,24 +64,39 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
       setZoomScale(1);
       setPanOffset({ x: 0, y: 0 });
 
-      await saveVisitRecord(
-        {
-          id: record.spotId,
-          name: record.name,
-          type: record.type,
-          denomination: record.denomination,
-          address: record.address,
-          lat: record.lat,
-          lng: record.lng,
-          sampleGoshuin: record.sampleGoshuin
-        },
-        {
-          visited: true,
-          visitedDate: record.visitedDate,
-          photoDataUrl: rotatedUrl,
-          memo: record.memo
+      if (record.isBookCover && record.bookId) {
+        const bookPatch =
+          record.coverSide === 'back'
+            ? { id: record.bookId, backPhoto: rotatedUrl }
+            : { id: record.bookId, coverPhoto: rotatedUrl };
+        await saveGoshuinBook(bookPatch);
+        if (onUpdatedRecord) {
+          onUpdatedRecord({ ...record, photoDataUrl: rotatedUrl });
         }
-      );
+      } else {
+        const updated = await saveVisitRecord(
+          {
+            id: record.spotId,
+            placeId: record.placeId || record.spotId,
+            name: record.name || '名称未設定',
+            type: record.type || 'shrine',
+            denomination: record.denomination,
+            address: record.address,
+            lat: record.lat,
+            lng: record.lng,
+            sampleGoshuin: record.sampleGoshuin
+          },
+          {
+            visited: true,
+            visitedDate: record.visitedDate,
+            photoDataUrl: rotatedUrl,
+            memo: record.memo
+          }
+        );
+        if (onUpdatedRecord) {
+          onUpdatedRecord(updated || { ...record, photoDataUrl: rotatedUrl });
+        }
+      }
     } catch (err) {
       console.error('画像回転エラー:', err);
     } finally {
@@ -87,6 +107,7 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
   // ズーム中の指ドラッグ・マウスドラッグ移動処理
   const handlePointerDown = (clientX, clientY) => {
     if (zoomScale <= 1) return;
+    setIsDragging(true);
     dragStartRef.current = {
       startX: clientX - panOffset.x,
       startY: clientY - panOffset.y
@@ -102,12 +123,14 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
 
   const handlePointerUp = () => {
     dragStartRef.current = null;
+    setIsDragging(false);
   };
 
+  const safeRecordName = record.name || '名称未設定';
   const firstSample = record.sampleGoshuin?.[0] || {
-    calligraphy: record.name.slice(0, 4),
+    calligraphy: safeRecordName.slice(0, 4),
     subText: record.visitedDate || '奉拝',
-    stampText: `${record.name.slice(0, 3)}印`
+    stampText: `${safeRecordName.slice(0, 3)}印`
   };
 
   return (
@@ -177,7 +200,7 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
         }}
         onTouchEnd={handlePointerUp}
         onDoubleClick={handleToggleZoom}
-        className="relative flex-1 w-full max-w-[430px] mx-auto my-2 flex items-center justify-center overflow-hidden rounded-3xl border-2 border-kin/50 bg-[#1a1817] shadow-[0_0_50px_rgba(0,0,0,0.8)]"
+        className="touch-none relative flex-1 w-full max-w-[430px] mx-auto my-2 flex items-center justify-center overflow-hidden rounded-3xl border-2 border-kin/50 bg-[#1a1817] shadow-[0_0_50px_rgba(0,0,0,0.8)]"
       >
         {currentPhotoUrl ? (
           <div
@@ -185,11 +208,11 @@ export default function GoshuinPhotoLightbox({ record, onClose }) {
               transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale}) rotate(${
                 isFullLandscapeView ? 90 : 0
               }deg)`,
-              transition: dragStartRef.current ? 'none' : 'transform 0.25s ease-out'
+              transition: isDragging ? 'none' : 'transform 0.25s ease-out'
             }}
             className={`flex items-center justify-center ${
               isFullLandscapeView
-                ? 'w-[70vh] h-[88vw] max-w-none'
+                ? 'w-[70vh] h-[min(88vw,400px)] max-w-none'
                 : 'w-full h-full p-2'
             } ${zoomScale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'}`}
           >

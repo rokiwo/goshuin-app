@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   BookOpen,
@@ -7,7 +7,7 @@ import {
   Layers,
   ChevronLeft
 } from 'lucide-react';
-import { assignVisitsToBook, db } from '../db/database.js';
+import { db } from '../db/database.js';
 
 /**
  * 登録済みの御朱印を、特定の実物御朱印帳（冊）に
@@ -22,15 +22,22 @@ export default function BookAssignModal({
   const [selectedSpotIds, setSelectedSpotIds] = useState([]);
   const [isSaving, setIsSaving] = useState(false);
 
+  const visitedOnly = React.useMemo(
+    () => (allVisits || []).filter((r) => r && r.visited),
+    [allVisits]
+  );
+  const visitedOnlyRef = useRef(visitedOnly);
+  visitedOnlyRef.current = visitedOnly;
+
+  // モーダルを開いた時／対象冊が変わった時のみ初期選択をセット（バックグラウンド同期で編集中チェックがリセットされるバグを防止）
   useEffect(() => {
-    if (activeBook && isOpen) {
-      // 現在この冊に入っている御朱印を初期選択状態にする
-      const currentMemberIds = allVisits
+    if (activeBook?.id && isOpen) {
+      const currentMemberIds = visitedOnlyRef.current
         .filter((r) => r.bookId === activeBook.id)
         .map((r) => r.spotId);
       setSelectedSpotIds(currentMemberIds);
     }
-  }, [activeBook, isOpen, allVisits]);
+  }, [activeBook?.id, isOpen]);
 
   if (!isOpen || !activeBook) return null;
 
@@ -41,29 +48,30 @@ export default function BookAssignModal({
     );
   };
 
-  // 保存処理
+  // 保存処理（実際に変更があるレコードだけ更新）
   const handleSave = async (e) => {
     e.preventDefault();
     try {
       setIsSaving(true);
       const now = new Date().toISOString();
-      const currentMemberIds = allVisits
+      const selectedSet = new Set(selectedSpotIds);
+      const currentMemberIds = visitedOnly
         .filter((r) => r.bookId === activeBook.id)
         .map((r) => r.spotId);
 
-      // 1. チェックされたものは activeBook.id を設定
+      // 1. 新たにチェックされたものだけ activeBook.id を設定
       for (const id of selectedSpotIds) {
         const rec = await db.visits.get(id);
-        if (rec) {
+        if (rec && rec.bookId !== activeBook.id) {
           await db.visits.put({ ...rec, bookId: activeBook.id, updatedAt: now });
         }
       }
 
       // 2. もともと入っていたがチェックを外されたものは bookId を空（未分類）に戻す
       for (const id of currentMemberIds) {
-        if (!selectedSpotIds.includes(id)) {
+        if (!selectedSet.has(id)) {
           const rec = await db.visits.get(id);
-          if (rec) {
+          if (rec && rec.bookId === activeBook.id) {
             await db.visits.put({ ...rec, bookId: '', updatedAt: now });
           }
         }
@@ -79,6 +87,9 @@ export default function BookAssignModal({
       } catch {}
 
       onClose();
+    } catch (err) {
+      console.error('冊振り分け保存エラー:', err);
+      alert('振り分けの保存に失敗しました。もう一度お試しください。');
     } finally {
       setIsSaving(false);
     }

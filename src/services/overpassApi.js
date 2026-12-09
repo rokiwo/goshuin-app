@@ -36,17 +36,18 @@ export function calculateDistanceKm(lat1, lng1, lat2, lng2) {
  */
 function isGoshuinCandidateName(name) {
   if (!name || name.length < 2) return false;
-  const clean = name.replace(/\s*[（(].*?[）)]\s*/g, '').trim();
+  const raw = String(name).trim();
+  const clean = raw.replace(/\s*[（(].*?[）)]\s*/g, '').trim();
   if (clean.length < 2) return false;
 
-  // 非寺社（学校・病院・公会堂・廃寺跡・遺跡・駅・商業施設・新興宗教施設・キリスト教会等）を完全除外
+  // 非寺社（学校・病院・公会堂・廃寺跡・遺跡・駅・市町村・山・橋・球場・商業施設・新興宗教施設・キリスト教会等）を括弧含む原名で完全除外
   const excludePattern =
-    /(墓地|霊園|納骨堂|集会所|自治会館|公民館|公会堂|市民会館|文化会館|詰所|学校|学院|学園|大学|高校|中学|小学|幼稚|保育|病院|医療|クリニック|診療所|医院|薬局|廃寺|跡$|址$|古墳|遺跡|公園|駅$|インター|博物館|美術館|資料館|記念館|図書館|ホール|ホテル|旅館|マンション|株式会社|銀行|郵便局|市役所|区役所|町役場|村役場|警察|消防|キリスト|カトリック|プロテスタント|教会|天理教|金光教|黒住教|創価|顕正|幸福の科学|エホバ|モスク)/;
-  if (excludePattern.test(clean)) return false;
+    /(墓地|霊園|納骨堂|集会所|自治会館|公民館|公会堂|市民会館|文化会館|詰所|学校|学院|学園|大学|高校|中学|小学|幼稚|保育|病院|医療|クリニック|診療所|医院|薬局|廃寺|廃社|跡$|址$|古墳|遺跡|公園|駅$|停留所|インター|球場|スタジアム|博物館|美術館|資料館|記念館|図書館|ホール|ホテル|旅館|マンション|株式会社|銀行|郵便局|市役所|区役所|町役場|村役場|警察|消防|キリスト|カトリック|プロテスタント|教会|天理教|金光教|黒住教|創価|顕正|幸福の科学|エホバ|モスク|(?:市|区|町|村|郡|橋|山|岳|川|川原|池|駅|通り|商店街|の大杉|の大銀杏|のクス|のケヤキ)$)/;
+  if (excludePattern.test(raw) || excludePattern.test(clean)) return false;
 
-  // 寺社として明確な末尾・語尾を持つ名称のみ採用（「学院」「病院」「公会堂」等の部分一致誤爆を防止）
+  // 寺社として明確な末尾（$アンカー）を持つ名称のみ採用
   const validSuffixPattern =
-    /(神社|神宮|大社|天満宮|天神|天神社|八幡宮|八幡社|八幡|稲荷社|稲荷|戎社|恵比寿社|恵美須社|住吉社|春日社|八坂社|厳島社|権現|明神|大明神|大神宮|護國神社|護国神社|招魂社|東照宮|総社|惣社|一宮|社$|宮$|寺$|寺院|院$|精舎|精舍|大師|大師堂|観音堂|観音|不動堂|不動院|薬師堂|阿弥陀堂|毘沙門堂|弁天堂|弁財天|妙見堂|荒神|聖天|総本山|大本山|本山|別院|霊場|大仏|庵$|坊$)/;
+    /(?:神社|神宮|大社|天満宮|天神|天神社|八幡宮|八幡社|八幡|稲荷社|稲荷|戎社|恵比寿社|恵美須社|住吉社|春日社|八坂社|厳島社|権現|明神|大明神|大神宮|護國神社|護国神社|招魂社|東照宮|総社|惣社|一宮|社|宮|寺|寺院|院|精舎|精舍|大師|大師堂|観音堂|観音|不動堂|不動院|薬師堂|阿弥陀堂|毘沙門堂|弁天堂|弁財天|妙見堂|荒神|聖天|総本山|大本山|本山|別院|霊場|大仏|庵|坊)$/;
   return validSuffixPattern.test(clean);
 }
 
@@ -127,8 +128,11 @@ async function fetchWikipediaFamousTemplesAndShrines(centerLat, centerLng, radiu
     for (const item of items) {
       const title = item.title || '';
       if (!isGoshuinCandidateName(title)) continue;
-      const cleanName = title.replace(/\s*\(.*?\)\s*/g, '').trim();
-      const isShrine = /(神社|神宮|大社|天満宮|天神|八幡|稲荷|戎|恵比寿|皇大|住吉|春日|八坂|厳島|素盞嗚|権現|明神)$/.test(cleanName);
+      const cleanName = title.replace(/\s*[（(].*?[）)]\s*/g, '').trim();
+      const isShrine =
+        /(?:神社|神宮|大社|天満宮|天神|天神社|八幡宮|八幡社|八幡|稲荷社|稲荷|戎|戎社|恵比寿|恵比寿社|恵美須|恵美須社|皇大|住吉|住吉社|春日|春日社|八坂|八坂社|厳島|厳島社|素盞嗚|権現|明神|大明神|大神宮|護國神社|護国神社|招魂社|東照宮|総社|惣社|一宮|宮|社)$/.test(
+          cleanName
+        );
       const type = isShrine ? 'shrine' : 'temple';
       const denomination = isShrine ? '神道（有名神社）' : '仏教（有名寺院）';
 
@@ -289,10 +293,13 @@ export async function fetchNearbyWorshipSpots(
         : 'temple';
     const denomination = formatDenomination(tags, type);
 
-    const city = tags['addr:city'] || '';
+    const city = tags['addr:city'] || tags['addr:town'] || tags['addr:village'] || '';
+    const ward = tags['addr:ward'] || '';
     const sub = tags['addr:suburb'] || tags['addr:quarter'] || tags['addr:neighbourhood'] || '';
     const block = tags['addr:block_number'] || tags['addr:housenumber'] || '';
-    const fullAddr = tags['addr:full'] || `${tags['addr:province'] || ''}${city}${sub}${block}`.trim();
+    const fullAddr =
+      tags['addr:full'] ||
+      `${tags['addr:province'] || ''}${city}${ward}${sub}${block}`.trim();
 
     // 社務所・公式サイト・Wikipedia・連絡先・文化財・主要社格がある寺社を「御朱印有力（ホトカミ掲載クラス）」として判定（小祠・道祖神は除外）
     const isWaysideMinor =

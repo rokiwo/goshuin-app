@@ -25,10 +25,63 @@ db.version(4).stores({
 });
 
 /**
+ * ローカルタイムゾーン（JST等）の YYYY-MM-DD を返す共通ヘルパー（UTCズレ防止）
+ */
+export function formatLocalDateIso(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * 緯度・経度の安全な数値変換（null / "" / NaN を undefined にして(0,0)誤登録を防止）
+ */
+export function toFiniteCoord(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function markPendingDelete(storageKey, id, iso = new Date().toISOString()) {
+  if (!storageKey || !id || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const parsed = raw ? JSON.parse(raw) : {};
+    parsed[id] = iso;
+    localStorage.setItem(storageKey, JSON.stringify(parsed));
+  } catch {
+    // ignore
+  }
+}
+
+function clearPendingDelete(storageKey, id) {
+  if (!storageKey || !id || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed[id]) {
+      delete parsed[id];
+      if (Object.keys(parsed).length === 0) {
+        localStorage.removeItem(storageKey);
+      } else {
+        localStorage.setItem(storageKey, JSON.stringify(parsed));
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
  * 夫婦共有が有効なら裏側でクラウド同期を走らせる共通ヘルパー
  */
 function triggerBackgroundSync() {
   try {
+    if (typeof localStorage === 'undefined') return;
     const savedPasscode = localStorage.getItem('goshuin_couple_passcode');
     if (savedPasscode) {
       import('../services/coupleSyncService.js').then(({ syncCoupleGoshuinData }) => {
@@ -71,12 +124,14 @@ export async function saveVisitRecord(spot, updates = {}) {
 
   const nextVisited = updates.visited !== undefined ? updates.visited : (existing?.visited ?? false);
   const nextPhoto = updates.photoDataUrl !== undefined ? updates.photoDataUrl : (existing?.photoDataUrl ?? null);
+  const photoExplicitlyRemoved =
+    updates.photoDataUrl === null && Boolean(existing?.photoDataUrl);
   const nextMemo = updates.memo !== undefined ? updates.memo : (existing?.memo ?? '');
   const nextVisitedDate = updates.visitedDate || existing?.visitedDate || todayStr;
   const nextAiSpotGuide = updates.aiSpotGuide !== undefined ? updates.aiSpotGuide : (existing?.aiSpotGuide ?? null);
   const nextAiPhotoAnalysis = updates.aiPhotoAnalysis !== undefined ? updates.aiPhotoAnalysis : (existing?.aiPhotoAnalysis ?? null);
 
-  // 社寺ID・所属する実物御朱印帳・グループ名（未指定なら既存値を維持）
+  // 社寺ID・所属する実物御朱印帳・グループ名・並び順（未指定なら既存値を維持）
   const nextPlaceId =
     updates.placeId !== undefined
       ? updates.placeId
@@ -85,23 +140,37 @@ export async function saveVisitRecord(spot, updates = {}) {
     updates.bookId !== undefined ? updates.bookId : (existing?.bookId ?? '');
   const nextGroupName =
     updates.groupName !== undefined ? updates.groupName : (existing?.groupName ?? '');
+  const nextLat = toFiniteCoord(spot.lat) ?? toFiniteCoord(existing?.lat);
+  const nextLng = toFiniteCoord(spot.lng) ?? toFiniteCoord(existing?.lng);
 
   const record = {
+    ...(existing || {}),
     spotId: spot.id,
     placeId: nextPlaceId || spot.id,
-    name: spot.name,
-    type: spot.type, // 'shrine' | 'temple'
-    denomination: spot.denomination || (spot.type === 'shrine' ? '神道' : '仏教'),
+    name: spot.name || existing?.name || '名称未設定',
+    type: spot.type || existing?.type || 'shrine', // 'shrine' | 'temple'
+    denomination:
+      spot.denomination ||
+      existing?.denomination ||
+      ((spot.type || existing?.type) === 'temple' ? '仏教' : '神道'),
     address: spot.address || existing?.address || '',
-    lat: spot.lat ?? existing?.lat,
-    lng: spot.lng ?? existing?.lng,
-    sampleGoshuin: spot.sampleGoshuin || existing?.sampleGoshuin || [],
+    lat: nextLat,
+    lng: nextLng,
+    sampleGoshuin:
+      (Array.isArray(spot.sampleGoshuin) && spot.sampleGoshuin.length > 0
+        ? spot.sampleGoshuin
+        : existing?.sampleGoshuin) || [],
     visited: Boolean(nextVisited),
     visitedDate: nextVisitedDate,
     visitedAt: existing?.visitedAt || now,
     updatedAt: now,
     photoDataUrl: nextPhoto,
     hasPhoto: Boolean(nextPhoto),
+    photoDeletedAt: photoExplicitlyRemoved
+      ? now
+      : nextPhoto
+        ? undefined
+        : existing?.photoDeletedAt,
     memo: nextMemo,
     bookId: nextBookId || '',
     groupName: (nextGroupName || '').trim(),
@@ -109,6 +178,7 @@ export async function saveVisitRecord(spot, updates = {}) {
     aiPhotoAnalysis: nextAiPhotoAnalysis
   };
 
+  clearPendingDelete('goshuin_pending_deleted_visits', spot.id);
   await db.visits.put(record);
   triggerBackgroundSync();
   return record;
@@ -130,6 +200,7 @@ export async function saveGoshuinBook(book) {
     createdAt: existing?.createdAt || now,
     updatedAt: now
   };
+  clearPendingDelete('goshuin_pending_deleted_books', record.id);
   await db.books.put(record);
   triggerBackgroundSync();
   return record;
@@ -137,23 +208,16 @@ export async function saveGoshuinBook(book) {
 
 /**
  * 実物の御朱印帳を削除（中の御朱印記録は消さず「未分類」に戻す）
+ * ★未送信削除キュー＋単一直列同期に統一し、オフライン復活や並列競合を防止
  */
 export async function deleteGoshuinBook(bookId) {
   if (!bookId) return;
+  markPendingDelete('goshuin_pending_deleted_books', bookId);
   await db.books.delete(bookId);
   const members = (await db.visits.toArray()).filter((v) => v.bookId === bookId);
   const now = new Date().toISOString();
   for (const m of members) {
     await db.visits.put({ ...m, bookId: '', updatedAt: now });
-  }
-  try {
-    const savedPasscode = localStorage.getItem('goshuin_couple_passcode');
-    if (savedPasscode) {
-      const { deleteCoupleGoshuinBook } = await import('../services/coupleSyncService.js');
-      await deleteCoupleGoshuinBook(bookId).catch(() => {});
-    }
-  } catch {
-    // オフライン時は無視
   }
   triggerBackgroundSync();
 }
@@ -241,12 +305,24 @@ export function groupVisitsByPlace(records = []) {
 
     if (!group) {
       const nk = normalizeSpotName(rec.name);
+      const recPref = extractPrefectureFromSpot(rec);
       group = groups.find((g) => {
         if (g.normName !== nk) return false;
-        if (typeof g.lat !== 'number' || typeof rec.lat !== 'number') return true;
-        const dLat = (g.lat - rec.lat) * 111;
-        const dLng = (g.lng - rec.lng) * 91;
-        return Math.hypot(dLat, dLng) < 0.4;
+        const gLat = toFiniteCoord(g.lat);
+        const gLng = toFiniteCoord(g.lng);
+        const rLat = toFiniteCoord(rec.lat);
+        const rLng = toFiniteCoord(rec.lng);
+        if (gLat !== undefined && gLng !== undefined && rLat !== undefined && rLng !== undefined) {
+          const dLat = (gLat - rLat) * 111;
+          const dLng = (gLng - rLng) * 91;
+          return Math.hypot(dLat, dLng) < 0.4;
+        }
+        // 座標欠損時は同一都道府県かつ住所が矛盾しない場合のみ統合（全国の同名社寺誤統合を防止）
+        const gPref = extractPrefectureFromSpot(g);
+        if (recPref !== '未分類' && gPref !== '未分類') {
+          return recPref === gPref;
+        }
+        return Boolean(g.address && rec.address && g.address === rec.address);
       });
     }
 
@@ -263,15 +339,22 @@ export function groupVisitsByPlace(records = []) {
         lng: rec.lng,
         records: [],
         count: 0,
-        latestDate: rec.visitedDate || ''
+        latestDate: rec.visitedDate || '',
+        _latestDateKey: parseVisitedDateKey(rec)
       };
       groups.push(group);
     }
     byPlace.set(pid, group);
     group.records.push(rec);
     group.count = group.records.length;
-    if (rec.visitedDate) {
+    const recDateKey = parseVisitedDateKey(rec);
+    if (
+      rec.visitedDate &&
+      (group._latestDateKey === '9999-12-31' ||
+        (recDateKey !== '9999-12-31' && recDateKey >= group._latestDateKey))
+    ) {
       group.latestDate = rec.visitedDate;
+      group._latestDateKey = recDateKey;
     }
     if (!group.address && rec.address) {
       group.address = rec.address;
@@ -281,13 +364,13 @@ export function groupVisitsByPlace(records = []) {
     }
   }
 
-  // 同じ社寺内の御朱印を placeOrder 順にソート
+  // 同じ社寺内の御朱印を placeOrder 順 → 正規化日付順にソート
   for (const g of groups) {
     g.records.sort((a, b) => {
       const oa = typeof a.placeOrder === 'number' ? a.placeOrder : 999999;
       const ob = typeof b.placeOrder === 'number' ? b.placeOrder : 999999;
       if (oa !== ob) return oa - ob;
-      return (a.visitedDate || '').localeCompare(b.visitedDate || '');
+      return parseVisitedDateKey(a).localeCompare(parseVisitedDateKey(b));
     });
   }
 
@@ -319,13 +402,13 @@ export function groupVisitsByCustomGroup(records = []) {
     count: recs.length
   }));
 
-  // 各巡拝グループ内の御朱印を groupOrder 順にソート
+  // 各巡拝グループ内の御朱印を groupOrder 順 → 正規化日付順にソート
   for (const item of result) {
     item.records.sort((a, b) => {
       const oa = typeof a.groupOrder === 'number' ? a.groupOrder : 999999;
       const ob = typeof b.groupOrder === 'number' ? b.groupOrder : 999999;
       if (oa !== ob) return oa - ob;
-      return (a.visitedDate || '').localeCompare(b.visitedDate || '');
+      return parseVisitedDateKey(a).localeCompare(parseVisitedDateKey(b));
     });
   }
 
@@ -335,7 +418,7 @@ export function groupVisitsByCustomGroup(records = []) {
       const oa = typeof a.groupOrder === 'number' ? a.groupOrder : 999999;
       const ob = typeof b.groupOrder === 'number' ? b.groupOrder : 999999;
       if (oa !== ob) return oa - ob;
-      return (a.visitedDate || '').localeCompare(b.visitedDate || '');
+      return parseVisitedDateKey(a).localeCompare(parseVisitedDateKey(b));
     });
     result.push({
       groupName: 'その他の御朱印（グループ未設定）',
@@ -380,31 +463,23 @@ export async function reorderVisitsInPlace(orderedSpotIds = []) {
 
 /**
  * 登録済みの御朱印記録を削除する関数
- * 夫婦の合言葉が設定されている場合はクラウド側のデータからも削除を同期します
+ * ★未送信削除キュー＋単一直列同期に統一し、オフライン復活や同期中の競合復活を防止
  */
 export async function deleteVisitRecord(spotId) {
   if (!spotId) return;
+  markPendingDelete('goshuin_pending_deleted_visits', spotId);
   await db.visits.delete(spotId);
-
-  try {
-    const savedPasscode = localStorage.getItem('goshuin_couple_passcode');
-    if (savedPasscode) {
-      const { deleteCoupleGoshuinRecord } = await import(
-        '../services/coupleSyncService.js'
-      );
-      await deleteCoupleGoshuinRecord(spotId).catch(() => {});
-    }
-  } catch {
-    // オフライン時は無視
-  }
+  triggerBackgroundSync();
 }
 
 /**
- * 参拝日文字列（「2026年7月31日」「令和6年5月3日」「2026-07-31」等）を比較可能な「YYYY-MM-DD」形式へ変換する
+ * 参拝日文字列（「2026年7月31日」「令和6年5月3日」「２０２６年７月３１日」「2026-07-31」等）を比較可能な「YYYY-MM-DD」形式へ変換する
  */
 export function parseVisitedDateKey(record) {
   if (!record) return '9999-12-31';
-  const raw = String(record.visitedDate || '').trim();
+  const raw = String(record.visitedDate || '')
+    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .trim();
 
   // 1. 西暦「YYYY年M月D日」「YYYY-M-D」「YYYY/M/D」「YYYY.M.D」
   const westernMatch = raw.match(/(\d{4})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})/);
@@ -415,24 +490,27 @@ export function parseVisitedDateKey(record) {
     return `${y}-${m}-${d}`;
   }
 
-  // 2. 和暦「令和X年M月D日」「平成X年M月D日」
-  const warekiMatch = raw.match(/(令和|平成|昭和)\s*(元|\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})/);
+  // 2. 和暦「令和X年M月D日」「平成X年M月D日」「R6.5.3」等
+  const warekiMatch = raw.match(/(令和|平成|昭和|R|H|S)\s*(元|\d{1,2})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})/i);
   if (warekiMatch) {
-    const era = warekiMatch[1];
+    const era = warekiMatch[1].toUpperCase();
     const eraYear = warekiMatch[2] === '元' ? 1 : Number(warekiMatch[2]);
     let baseYear = 2018;
-    if (era === '平成') baseYear = 1988;
-    if (era === '昭和') baseYear = 1925;
+    if (era === '平成' || era === 'H') baseYear = 1988;
+    if (era === '昭和' || era === 'S') baseYear = 1925;
     const y = String(baseYear + eraYear);
     const m = String(Number(warekiMatch[3])).padStart(2, '0');
     const d = String(Number(warekiMatch[4])).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
 
-  // 3. フォールバック：visitedAt または updatedAt の日付部分
-  const fallbackIso = String(record.visitedAt || record.updatedAt || '').slice(0, 10);
-  if (/^\d{4}-\d{2}-\d{2}$/.test(fallbackIso)) {
-    return fallbackIso;
+  // 3. フォールバック：visitedAt または updatedAt をローカル（JST）日付へ変換（UTC 1日ズレ防止）
+  const fallbackRaw = record.visitedAt || record.updatedAt;
+  if (fallbackRaw) {
+    const localIso = formatLocalDateIso(fallbackRaw);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(localIso)) {
+      return localIso;
+    }
   }
 
   return '9999-12-31';
@@ -490,17 +568,24 @@ export function compressImageToBase64(file) {
           }
         }
         const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = Math.max(1, width);
+        canvas.height = Math.max(1, height);
         const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
+        if (!ctx) {
+          reject(new Error('画像の描画コンテキスト取得に失敗しました。'));
+          return;
+        }
+        // 透過PNGがJPEG変換時に黒塗りにならないよう白背景で初期化
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.84);
         resolve(compressedDataUrl);
       };
-      img.onerror = (err) => reject(err);
+      img.onerror = () => reject(new Error('画像形式の読み込みに失敗しました。'));
       img.src = event.target.result;
     };
-    reader.onerror = (err) => reject(err);
+    reader.onerror = () => reject(new Error('ファイルの読み込みに失敗しました。'));
     reader.readAsDataURL(file);
   });
 }
@@ -518,15 +603,21 @@ export function rotateBase64Image90(base64Url, clockwise = true) {
     const img = new Image();
     img.onload = () => {
       const canvas = document.createElement('canvas');
-      canvas.width = img.height;
-      canvas.height = img.width;
+      canvas.width = Math.max(1, img.height);
+      canvas.height = Math.max(1, img.width);
       const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('画像の回転処理に失敗しました。'));
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.translate(canvas.width / 2, canvas.height / 2);
       ctx.rotate((clockwise ? 90 : -90) * (Math.PI / 180));
       ctx.drawImage(img, -img.width / 2, -img.height / 2);
       resolve(canvas.toDataURL('image/jpeg', 0.86));
     };
-    img.onerror = (err) => reject(err);
+    img.onerror = () => reject(new Error('画像の回転読み込みに失敗しました。'));
     img.src = base64Url;
   });
 }
@@ -546,7 +637,12 @@ export async function exportGoshuinBackup() {
     viewMode: localStorage.getItem('goshuin_book_viewmode') || '',
     couplePasscode: localStorage.getItem('goshuin_couple_passcode') || '',
     coupleIsHost: localStorage.getItem('goshuin_couple_is_host') || '',
-    geminiApiKey: localStorage.getItem('gemini_api_key') || ''
+    geminiApiKey:
+      localStorage.getItem('goshuin_gemini_api_key') ||
+      localStorage.getItem('gemini_api_key') ||
+      '',
+    geminiModel: localStorage.getItem('goshuin_gemini_model') || '',
+    searchRadiusKm: localStorage.getItem('goshuin_search_radius_km') || ''
   };
 
   const backupData = {
@@ -566,21 +662,23 @@ export async function exportGoshuinBackup() {
   const jsonStr = JSON.stringify(backupData, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
   const now = new Date();
-  const nowStr = now.toISOString().slice(0, 10);
+  const nowStr = formatLocalDateIso(now);
   const timeStr = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
   const fileName = `goshuin_backup_${nowStr}_${timeStr}.json`;
 
+  const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
+  link.href = objectUrl;
   link.download = fileName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(link.href);
+  // iOS Safari 等でダウンロード開始前に破棄されないよう遅延 revoke
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 
   return {
     fileName,
-    visitsCount: visits.length,
+    visitsCount: visits.filter((v) => v.visited).length,
     booksCount: books.length,
     favoritesCount: favorites.length
   };
@@ -588,6 +686,7 @@ export async function exportGoshuinBackup() {
 
 /**
  * JSONバックアップファイルの内容を読み込み、IndexedDBに復元する
+ * ★復元レコードの updatedAt を現在時刻に更新して、クラウド同期の古い削除履歴で再削除されるバグを防止
  * @param {string|object} content 
  * @param {'replace'|'merge'} mode 
  */
@@ -604,42 +703,74 @@ export async function importGoshuinBackup(content, mode = 'merge') {
   const booksToImport = Array.isArray(data.books) ? data.books : [];
   const favoritesToImport = Array.isArray(data.favorites) ? data.favorites : [];
   const routesToImport = Array.isArray(data.aiRoutes) ? data.aiRoutes : [];
+  const restoreNow = new Date().toISOString();
 
-  if (mode === 'replace') {
-    await db.visits.clear();
-    await db.books.clear();
-    await db.favorites.clear();
-    await db.aiRoutes.clear();
-  }
-
-  // visits を保存
-  for (const v of visitsToImport) {
-    if (v && v.spotId) {
-      await db.visits.put(v);
+  await db.transaction('rw', db.visits, db.books, db.favorites, db.aiRoutes, async () => {
+    if (mode === 'replace') {
+      // replace 時は削除される既存IDを未送信削除キューにも記録し、同期で旧データが復活するのを防止
+      const prevVisits = await db.visits.toArray();
+      const prevBooks = await db.books.toArray();
+      const prevFavs = await db.favorites.toArray();
+      const nextVisitIds = new Set(visitsToImport.filter((v) => v?.spotId).map((v) => v.spotId));
+      const nextBookIds = new Set(booksToImport.filter((b) => b?.id).map((b) => b.id));
+      const nextFavIds = new Set(favoritesToImport.filter((f) => f?.spotId).map((f) => f.spotId));
+      for (const pv of prevVisits) {
+        if (pv.spotId && !nextVisitIds.has(pv.spotId)) {
+          markPendingDelete('goshuin_pending_deleted_visits', pv.spotId, restoreNow);
+        }
+      }
+      for (const pb of prevBooks) {
+        if (pb.id && !nextBookIds.has(pb.id)) {
+          markPendingDelete('goshuin_pending_deleted_books', pb.id, restoreNow);
+        }
+      }
+      for (const pf of prevFavs) {
+        if (pf.spotId && !nextFavIds.has(pf.spotId)) {
+          markPendingDelete('goshuin_pending_deleted_favs', pf.spotId, restoreNow);
+        }
+      }
+      await db.visits.clear();
+      await db.books.clear();
+      await db.favorites.clear();
+      await db.aiRoutes.clear();
     }
-  }
 
-  // books を保存
-  for (const b of booksToImport) {
-    if (b && b.id) {
-      await db.books.put(b);
+    for (const v of visitsToImport) {
+      if (v && v.spotId) {
+        clearPendingDelete('goshuin_pending_deleted_visits', v.spotId);
+        await db.visits.put({ ...v, updatedAt: restoreNow });
+      }
     }
-  }
 
-  // favorites を保存
-  for (const f of favoritesToImport) {
-    if (f && f.spotId) {
-      await db.favorites.put(f);
+    for (const b of booksToImport) {
+      if (b && b.id) {
+        clearPendingDelete('goshuin_pending_deleted_books', b.id);
+        await db.books.put({ ...b, updatedAt: restoreNow });
+      }
     }
-  }
 
-  // aiRoutes を保存
-  for (const r of routesToImport) {
-    if (r) {
-      const { id, ...rest } = r;
-      await db.aiRoutes.add(rest);
+    for (const f of favoritesToImport) {
+      if (f && f.spotId) {
+        clearPendingDelete('goshuin_pending_deleted_favs', f.spotId);
+        await db.favorites.put({ ...f, updatedAt: restoreNow });
+      }
     }
-  }
+
+    // merge 時の aiRoutes 重複増加を防ぐ（createdAt + areaName で重複判定）
+    const existingRoutes = await db.aiRoutes.toArray();
+    const existingRouteKeys = new Set(
+      existingRoutes.map((r) => `${r.createdAt || ''}::${r.areaName || ''}`)
+    );
+    for (const r of routesToImport) {
+      if (r) {
+        const key = `${r.createdAt || ''}::${r.areaName || ''}`;
+        if (mode === 'merge' && existingRouteKeys.has(key)) continue;
+        existingRouteKeys.add(key);
+        const { id, ...rest } = r;
+        await db.aiRoutes.add(rest);
+      }
+    }
+  });
 
   // settings の復元（存在すれば）
   if (data.settings) {
@@ -648,13 +779,21 @@ export async function importGoshuinBackup(content, mode = 'merge') {
     if (data.settings.viewMode) localStorage.setItem('goshuin_book_viewmode', data.settings.viewMode);
     if (data.settings.couplePasscode) localStorage.setItem('goshuin_couple_passcode', data.settings.couplePasscode);
     if (data.settings.coupleIsHost) localStorage.setItem('goshuin_couple_is_host', data.settings.coupleIsHost);
-    if (data.settings.geminiApiKey) localStorage.setItem('gemini_api_key', data.settings.geminiApiKey);
+    if (data.settings.geminiApiKey) {
+      localStorage.setItem('goshuin_gemini_api_key', data.settings.geminiApiKey);
+    }
+    if (data.settings.geminiModel) {
+      localStorage.setItem('goshuin_gemini_model', data.settings.geminiModel);
+    }
+    if (data.settings.searchRadiusKm) {
+      localStorage.setItem('goshuin_search_radius_km', data.settings.searchRadiusKm);
+    }
   }
 
   triggerBackgroundSync();
 
   return {
-    visitsCount: visitsToImport.length,
+    visitsCount: visitsToImport.filter((v) => v?.visited).length,
     booksCount: booksToImport.length,
     favoritesCount: favoritesToImport.length
   };
@@ -724,11 +863,43 @@ const PREF_CENTERS = [
   { name: '大分県', lat: 33.238, lng: 131.613 },
   { name: '宮崎県', lat: 31.911, lng: 131.424 },
   { name: '鹿児島県', lat: 31.56, lng: 130.558 },
-  { name: '沖縄県', lat: 26.212, lng: 127.681 }
+  { name: '沖縄県', lat: 26.212, lng: 127.681 },
+  // 県境の誤判定を防ぐ主要サブ地域代表点（淡路島・播磨・但馬・函館・丹後・泉南・吉野・伊勢志摩・東讃/西讃・備中など）
+  { name: '北海道', lat: 41.769, lng: 140.729 }, // 函館
+  { name: '北海道', lat: 43.771, lng: 142.365 }, // 旭川
+  { name: '北海道', lat: 42.985, lng: 144.382 }, // 釧路
+  { name: '兵庫県', lat: 34.815, lng: 134.685 }, // 姫路
+  { name: '兵庫県', lat: 34.756, lng: 134.391 }, // 赤穂
+  { name: '兵庫県', lat: 34.342, lng: 134.897 }, // 洲本（淡路島）
+  { name: '兵庫県', lat: 34.294, lng: 134.765 }, // 南あわじ
+  { name: '兵庫県', lat: 35.545, lng: 134.82 },  // 豊岡・城崎
+  { name: '兵庫県', lat: 34.738, lng: 135.341 }, // 西宮
+  { name: '兵庫県', lat: 34.734, lng: 135.406 }, // 尼崎
+  { name: '兵庫県', lat: 34.649, lng: 134.996 }, // 明石
+  { name: '大阪府', lat: 34.46, lng: 135.376 },  // 岸和田・泉南
+  { name: '大阪府', lat: 34.573, lng: 135.483 }, // 堺
+  { name: '京都府', lat: 35.448, lng: 135.386 }, // 舞鶴
+  { name: '京都府', lat: 35.536, lng: 135.196 }, // 宮津・天橋立
+  { name: '京都府', lat: 34.884, lng: 135.8 },   // 宇治
+  { name: '奈良県', lat: 34.357, lng: 135.858 }, // 吉野
+  { name: '三重県', lat: 34.487, lng: 136.709 }, // 伊勢
+  { name: '和歌山県', lat: 33.729, lng: 135.377 }, // 田辺・白浜
+  { name: '和歌山県', lat: 33.724, lng: 135.991 }, // 新宮・熊野
+  { name: '岡山県', lat: 34.585, lng: 133.772 }, // 倉敷
+  { name: '香川県', lat: 34.251, lng: 134.358 }, // 東かがわ
+  { name: '香川県', lat: 34.185, lng: 133.816 }, // 琴平・善通寺
+  { name: '香川県', lat: 34.128, lng: 133.663 }, // 観音寺
+  { name: '広島県', lat: 34.486, lng: 133.362 }, // 福山
+  { name: '島根県', lat: 35.367, lng: 132.755 }, // 出雲
+  { name: '長野県', lat: 36.238, lng: 137.972 }, // 松本
+  { name: '静岡県', lat: 34.711, lng: 137.726 }, // 浜松
+  { name: '愛知県', lat: 34.769, lng: 137.391 }, // 豊橋
+  { name: '福島県', lat: 37.05, lng: 140.888 }   // いわき
 ];
 
 /**
  * 住所・都道府県プロパティ・緯度経度から都道府県名（47都道府県）を確実に判定する
+ * ★2パス化により「大阪府大阪市福島区→福島県」「大阪府河内長野市→長野県」等の略称誤爆を完全防止
  */
 export function extractPrefectureFromSpot(spot = {}) {
   const rawPref = String(spot.prefecture || '').trim();
@@ -736,24 +907,45 @@ export function extractPrefectureFromSpot(spot = {}) {
     return rawPref;
   }
 
-  const text = `${rawPref} ${spot.address || ''} ${spot.name || ''}`;
-  for (const p of ALL_PREFECTURES) {
-    if (text.includes(p)) return p;
-    const shortName = p.replace(/[都府県]$/, '');
-    if (shortName.length >= 2 && p !== '北海道' && text.includes(shortName)) {
-      // 「京都府」と「東京都」の誤判定を防ぐ
-      if (shortName === '東京' && text.includes('東京')) return '東京都';
-      if (shortName === '京都' && !text.includes('東京')) return '京都府';
-      if (shortName !== '東京' && shortName !== '京都') return p;
+  const addrText = String(spot.address || '').trim();
+  const cleanAddr = addrText.replace(/^〒\s*\d{3}-?\d{4}\s*/, '');
+
+  // パス1: 住所文字列内の「正式47都道府県フル名」を最優先で検索（最も先頭に近い一致を採用）
+  if (cleanAddr) {
+    let earliestPref = '';
+    let earliestIdx = Infinity;
+    for (const p of ALL_PREFECTURES) {
+      const idx = cleanAddr.indexOf(p);
+      if (idx !== -1 && idx < earliestIdx) {
+        earliestIdx = idx;
+        earliestPref = p;
+      }
+    }
+    if (earliestPref) return earliestPref;
+  }
+
+  // パス2: rawPref（例: "大阪", "京都"）または住所の先頭が短縮都道府県名で始まっている場合のみ採用
+  const prefCandidateTexts = [rawPref, cleanAddr].filter(Boolean);
+  for (const t of prefCandidateTexts) {
+    for (const p of ALL_PREFECTURES) {
+      if (t.startsWith(p)) return p;
+      const shortName = p.replace(/[都府県]$/, '');
+      if (shortName.length >= 2 && p !== '北海道' && t.startsWith(shortName)) {
+        if (shortName === '東京') return '東京都';
+        if (shortName === '京都') return '京都府';
+        return p;
+      }
     }
   }
 
-  // 座標があれば一番近い都道府県を推定
-  if (typeof spot.lat === 'number' && typeof spot.lng === 'number' && !Number.isNaN(spot.lat) && !Number.isNaN(spot.lng)) {
+  // パス3: 座標があれば代表点（主要サブ地域含む）から最寄りの都道府県を推定
+  const lat = toFiniteCoord(spot.lat);
+  const lng = toFiniteCoord(spot.lng);
+  if (lat !== undefined && lng !== undefined) {
     let bestPref = '兵庫県';
     let minD = Infinity;
     for (const c of PREF_CENTERS) {
-      const d = Math.hypot((spot.lat - c.lat) * 111, (spot.lng - c.lng) * 91);
+      const d = Math.hypot((lat - c.lat) * 111, (lng - c.lng) * 91);
       if (d < minD) {
         minD = d;
         bestPref = c.name;
@@ -767,62 +959,54 @@ export function extractPrefectureFromSpot(spot = {}) {
 
 /**
  * 神社・お寺をお気に入りに追加・更新する
+ * ★ユーザーが手動変更した登録県（existing.prefecture）を行く前メモ保存等で上書きしない優先順位に修正
  */
 export async function saveFavoriteSpot(spot, updates = {}) {
   if (!spot || !spot.id) return null;
   const existing = await db.favorites.get(spot.id);
   const now = new Date().toISOString();
+
+  const existingValidPref =
+    existing?.prefecture && ALL_PREFECTURES.includes(existing.prefecture)
+      ? existing.prefecture
+      : '';
+  const updatesValidPref =
+    updates.prefecture && ALL_PREFECTURES.includes(updates.prefecture)
+      ? updates.prefecture
+      : '';
+  const spotValidPref =
+    spot.prefecture && ALL_PREFECTURES.includes(spot.prefecture)
+      ? spot.prefecture
+      : '';
+
   const prefecture =
-    updates.prefecture ||
-    spot.prefecture ||
-    existing?.prefecture ||
+    updatesValidPref ||
+    existingValidPref ||
+    spotValidPref ||
     extractPrefectureFromSpot(spot);
 
-  const parsedLat =
-    spot.lat !== undefined && spot.lat !== null
-      ? Number(spot.lat)
-      : existing?.lat !== undefined && existing?.lat !== null
-        ? Number(existing.lat)
-        : undefined;
-  const parsedLng =
-    spot.lng !== undefined && spot.lng !== null
-      ? Number(spot.lng)
-      : existing?.lng !== undefined && existing?.lng !== null
-        ? Number(existing.lng)
-        : undefined;
+  const parsedLat = toFiniteCoord(spot.lat) ?? toFiniteCoord(existing?.lat);
+  const parsedLng = toFiniteCoord(spot.lng) ?? toFiniteCoord(existing?.lng);
 
   const record = {
     spotId: spot.id,
-    name: spot.name,
+    name: spot.name || existing?.name || '名称未設定',
     type: spot.type || existing?.type || 'shrine',
-    denomination: spot.denomination || existing?.denomination || (spot.type === 'temple' ? '仏教（寺院）' : '神道（神社）'),
+    denomination:
+      spot.denomination ||
+      existing?.denomination ||
+      ((spot.type || existing?.type) === 'temple' ? '仏教（寺院）' : '神道（神社）'),
     address: spot.address || existing?.address || '',
     prefecture,
-    lat: !Number.isNaN(parsedLat) ? parsedLat : undefined,
-    lng: !Number.isNaN(parsedLng) ? parsedLng : undefined,
+    lat: parsedLat,
+    lng: parsedLng,
     memo: updates.memo !== undefined ? updates.memo : (existing?.memo ?? ''),
     sampleGoshuin: spot.sampleGoshuin || existing?.sampleGoshuin || [],
     createdAt: existing?.createdAt || now,
     updatedAt: now
   };
 
-  try {
-    const rawDel = localStorage.getItem('goshuin_pending_deleted_favs');
-    if (rawDel) {
-      const parsed = JSON.parse(rawDel);
-      if (parsed && parsed[spot.id]) {
-        delete parsed[spot.id];
-        if (Object.keys(parsed).length === 0) {
-          localStorage.removeItem('goshuin_pending_deleted_favs');
-        } else {
-          localStorage.setItem('goshuin_pending_deleted_favs', JSON.stringify(parsed));
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-
+  clearPendingDelete('goshuin_pending_deleted_favs', spot.id);
   await db.favorites.put(record);
   triggerBackgroundSync();
   return record;
@@ -833,14 +1017,7 @@ export async function saveFavoriteSpot(spot, updates = {}) {
  */
 export async function removeFavoriteSpot(spotId) {
   if (!spotId) return;
-  try {
-    const rawDel = localStorage.getItem('goshuin_pending_deleted_favs');
-    const parsed = rawDel ? JSON.parse(rawDel) : {};
-    parsed[spotId] = new Date().toISOString();
-    localStorage.setItem('goshuin_pending_deleted_favs', JSON.stringify(parsed));
-  } catch {
-    // ignore
-  }
+  markPendingDelete('goshuin_pending_deleted_favs', spotId);
   await db.favorites.delete(spotId);
   triggerBackgroundSync();
 }

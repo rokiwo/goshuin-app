@@ -272,13 +272,13 @@ const SEARCH_CACHE_TTL_MS = 180000;
 const REV_GEO_CACHE = new Map();
 
 const BAD_ADDRESS_RE =
-  /(?:Wikipedia|掲載社寺|周辺有名社寺|所在地は地図ピン|住所情報あり|にある|に位置する|に鎮座する|に所在する|の東隣|の西側|の中濃地域|南部|北部|東部|西部|（[^）]*(?:神社|神宮|大社|寺|院|宮)）)/;
+  /(?:Wikipedia|掲載社寺|周辺有名社寺|所在地は地図ピン|住所情報あり|にある|に位置する|に鎮座する|に所在する|の東隣|の西側|の中濃地域|（[^）]*(?:神社|神宮|大社|寺|院|宮)）)/;
 
 const NON_WORSHIP_SUFFIX_RE =
-  /(?:都|道|府|県|市|区|町|村|郡|駅|停留所|バス停|病院|クリニック|公会堂|会館|美術館|博物館|公園|緑地|花やしき|遊園地|小学校|中学校|高校|高等学校|大学|郵便局|市役所|区役所|町役場|交差点|インターチェンジ|駐車場|ホテル|旅館|商店街|通り|墓地|霊園|納骨堂|集会所|自治会館|公民館|教会|モスク)$/;
+  /(?:都|道|府|県|市|区|町|村|郡|駅|停留所|バス停|病院|クリニック|公会堂|会館|美術館|博物館|公園|緑地|花やしき|遊園地|小学校|中学校|高校|高等学校|大学|郵便局|市役所|区役所|町役場|交差点|インターチェンジ|駐車場|ホテル|旅館|商店街|通り|墓地|霊園|納骨堂|集会所|自治会館|公民館|教会|モスク|離宮|東宮|龍宮|竜宮|台|山|岳|峠|川|橋)$/;
 
 const RELIGIOUS_TAIL_RE =
-  /(?:神社|神宮|大社|天満宮|八幡宮?|稲荷|権現|天神|明神|東照宮|護国神社|招魂社|大神宮|大明神|戎|恵比寿|恵美須|住吉|春日|八坂|厳島|素盞嗚|寺院?|院|大師|観音|不動|薬師|地蔵|本山|霊場|精舎|(?:観音堂|大師堂|不動堂|薬師堂|地蔵堂|阿弥陀堂|釈迦堂|本堂|御影堂|経堂|講堂|金堂|開山堂|三十三間堂)|庵|社|(?:の|ノ|之|一|二|若|今|西|新)宮)$/;
+  /(?:神社|神宮|大社|天満宮|八幡宮?|稲荷社?|権現|天神社?|明神|東照宮|護国神社|護國神社|招魂社|大神宮|大明神|戎社?|恵比寿社?|恵美須社?|住吉社?|春日社?|八坂社?|厳島社?|素盞嗚|総社|惣社|一宮|寺院?|院|大師|観音|不動|薬師|地蔵|本山|霊場|精舎|(?:観音堂|大師堂|不動堂|薬師堂|地蔵堂|阿弥陀堂|釈迦堂|本堂|御影堂|経堂|講堂|金堂|開山堂|三十三間堂)|庵|社|宮)$/;
 
 const RELIGIOUS_CONTAIN_RE =
   /(?:神社|神宮|大社|天満宮|八幡|稲荷|権現|明神|大神宮|寺院|観音堂|大師堂|不動尊)/;
@@ -486,7 +486,7 @@ async function searchViaGsiApi(cleanName, cleanArea = '', signal = null) {
       if (Number.isNaN(lat) || Number.isNaN(lng)) continue;
 
       if (!isValidWorshipSpotName(title)) continue;
-      if (dataSource !== '1' && !isReligiousPlaceName(title)) continue;
+      if (!isReligiousPlaceName(title)) continue;
 
       const prefFromCode = getPrefectureFromAddressCode(addressCode);
       const pref =
@@ -503,8 +503,9 @@ async function searchViaGsiApi(cleanName, cleanArea = '', signal = null) {
       }
 
       const type = inferSpotTypeFromName(title);
+      const normKey = normalizeShrineText(title).slice(0, 12);
       results.push({
-        id: `gsi-${lat.toFixed(5)}-${lng.toFixed(5)}`,
+        id: `gsi-${lat.toFixed(5)}-${lng.toFixed(5)}-${normKey}`,
         name: title,
         type,
         address: '',
@@ -1330,32 +1331,22 @@ export async function searchShrineCandidatesByName(
   }
 
   // 「京都 八坂神社」や「白鳥神社 · 東かがわ市, 香川県」のような区切り文字でも都道府県と社寺名を自動分割
+  // ★「東京大神宮 飯田橋」「大阪天満宮 梅」のように社寺名自体に県名を含むトークンを誤分割しないよう完全一致のみ県と判定
   if (!cleanArea && /[\s　・·,]/.test(cleanName)) {
     const tokens = cleanName.split(/[\s　・·,]+/).filter(Boolean);
     if (tokens.length >= 2) {
-      const prefIdx = tokens.findIndex((t) =>
-        ALL_PREFECTURES.some(
-          (p) =>
-            p === t ||
-            p.replace(/[都府県]$/, '') === t ||
-            t.includes(p.replace(/[都府県]$/, ''))
-        )
-      );
+      const isExactPrefToken = (t) =>
+        !isReligiousPlaceName(t) &&
+        ALL_PREFECTURES.some((p) => p === t || p.replace(/[都府県]$/, '') === t);
+      const prefIdx = tokens.findIndex(isExactPrefToken);
       if (prefIdx >= 0) {
         const matchedPref = ALL_PREFECTURES.find(
-          (p) =>
-            p === tokens[prefIdx] ||
-            p.replace(/[都府県]$/, '') === tokens[prefIdx] ||
-            tokens[prefIdx].includes(p.replace(/[都府県]$/, ''))
+          (p) => p === tokens[prefIdx] || p.replace(/[都府県]$/, '') === tokens[prefIdx]
         );
         cleanArea = matchedPref || tokens[prefIdx];
         const remaining = tokens.filter((_, idx) => idx !== prefIdx);
         const spotToken =
-          remaining.find((t) =>
-            /(?:神社|神宮|大社|天満宮|八幡|稲荷|権現|天神|明神|寺|院|堂|庵|大師|観音|不動|薬師|地蔵)/.test(
-              t
-            )
-          ) || remaining[0];
+          remaining.find((t) => isReligiousPlaceName(t)) || remaining.join(' ');
         cleanName = spotToken || remaining.join(' ');
       }
     }
