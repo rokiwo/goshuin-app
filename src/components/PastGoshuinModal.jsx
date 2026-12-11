@@ -176,6 +176,7 @@ export default function PastGoshuinModal({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setIsSearchingCandidates(true);
 
     const timer = setTimeout(async () => {
@@ -184,7 +185,15 @@ export default function PastGoshuinModal({
           cleanName,
           areaFilter.trim(),
           allSpotsRef.current,
-          userLocationRef.current
+          userLocationRef.current,
+          {
+            signal: controller.signal,
+            onPartialResults: (partial) => {
+              if (!cancelled && Array.isArray(partial) && partial.length > 0) {
+                setCandidates(partial);
+              }
+            }
+          }
         );
         if (!cancelled) {
           setCandidates(list);
@@ -198,10 +207,11 @@ export default function PastGoshuinModal({
           setIsSearchingCandidates(false);
         }
       }
-    }, 320);
+    }, 360);
 
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [spotName, areaFilter, isOpen]);

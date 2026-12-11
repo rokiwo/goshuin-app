@@ -7,7 +7,7 @@
 //   4. Wikipedia 日本語版 位置情報付き記事検索（有名社寺・別名・通称に強い）
 //   5. Overpass API / Gemini AI 検索フォールバック（上記で0件だった場合でも確実に発見）
 
-import { DEFAULT_CENTER } from '../data/seedSpots.js';
+import { DEFAULT_CENTER, SEED_SPOTS } from '../data/seedSpots.js';
 import { extractPrefectureFromSpot, ALL_PREFECTURES } from '../db/database.js';
 import { getGeminiApiKey, getGeminiModel } from './geminiService.js';
 
@@ -275,7 +275,7 @@ const BAD_ADDRESS_RE =
   /(?:Wikipedia|掲載社寺|周辺有名社寺|所在地は地図ピン|住所情報あり|にある|に位置する|に鎮座する|に所在する|の東隣|の西側|の中濃地域|（[^）]*(?:神社|神宮|大社|寺|院|宮)）)/;
 
 const NON_WORSHIP_SUFFIX_RE =
-  /(?:都|道|府|県|市|区|町|村|郡|駅|停留所|バス停|病院|クリニック|公会堂|会館|美術館|博物館|公園|緑地|花やしき|遊園地|小学校|中学校|高校|高等学校|大学|郵便局|市役所|区役所|町役場|交差点|インターチェンジ|駐車場|ホテル|旅館|商店街|通り|墓地|霊園|納骨堂|集会所|自治会館|公民館|教会|モスク|離宮|東宮|龍宮|竜宮|台|山|岳|峠|川|橋)$/;
+  /(?:都|道|府|県|市|区|町|村|郡|駅|停留所|バス停|病院|クリニック|公会堂|会館|美術館|博物館|公園|緑地|花やしき|遊園地|小学校|中学校|高校|高等学校|大学|郵便局|市役所|区役所|町役場|交差点|インターチェンジ|駐車場|ホテル|旅館|商店街|通り|墓地|霊園|納骨堂|集会所|自治会館|公民館|教会|モスク|離宮|東宮|龍宮|竜宮|台|岳|峠|川|橋)$/;
 
 const RELIGIOUS_TAIL_RE =
   /(?:神社|神宮|大社|天満宮|八幡宮?|稲荷社?|権現|天神社?|明神|東照宮|護国神社|護國神社|招魂社|大神宮|大明神|戎社?|恵比寿社?|恵美須社?|住吉社?|春日社?|八坂社?|厳島社?|素盞嗚|総社|惣社|一宮|寺院?|院|大師|観音|不動|薬師|地蔵|本山|霊場|精舎|(?:観音堂|大師堂|不動堂|薬師堂|地蔵堂|阿弥陀堂|釈迦堂|本堂|御影堂|経堂|講堂|金堂|開山堂|三十三間堂)|庵|社|宮)$/;
@@ -372,13 +372,13 @@ export async function reverseGeocodeJapaneseAddressFast(lat, lng, signal = null)
       fetchWithTimeout(
         `https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress?lat=${lat}&lon=${lng}`,
         {},
-        1100,
+        2200,
         signal
       ).then((r) => (r.ok ? r.json() : null)),
       fetchWithTimeout(
         `https://geoapi.heartrails.com/api/json?method=searchByGeoLocation&x=${lng}&y=${lat}`,
         {},
-        1100,
+        2200,
         signal
       ).then((r) => (r.ok ? r.json() : null))
     ]);
@@ -443,22 +443,22 @@ async function enrichCandidateAddresses(candidates = [], signal = null, limit = 
 }
 
 /**
- * 国土地理院（GSI）AddressSearch API で日本全国の神社・寺院を検索（2秒タイムアウト・誤マッチ除外）
+ * 国土地理院（GSI）AddressSearch API で日本全国の神社・寺院を検索（4.5秒タイムアウト・神社/寺院両バリアント対応）
  */
 async function searchViaGsiApi(cleanName, cleanArea = '', signal = null) {
   try {
     const variants = buildQueryVariants(cleanName);
     const queries = cleanArea
-      ? [`${cleanArea} ${cleanName}`, cleanName]
+      ? [`${cleanArea} ${cleanName}`, ...variants.slice(0, 2)]
       : variants;
 
     const allItems = [];
     const responses = await Promise.allSettled(
-      queries.slice(0, 2).map((q) =>
+      queries.slice(0, 3).map((q) =>
         fetchWithTimeout(
           `https://msearch.gsi.go.jp/address-search/AddressSearch?q=${encodeURIComponent(q)}`,
           {},
-          2000,
+          4500,
           signal
         )
       )
@@ -525,23 +525,21 @@ async function searchViaGsiApi(cleanName, cleanArea = '', signal = null) {
 }
 
 /**
- * Wikipedia 日本語版 API で位置情報付きの神社・寺院記事を検索（2.2秒タイムアウト・関連記事ノイズ除外）
- * ★通称・旧称・別名（例：「お菊神社」→「十二所神社」など）は本文明記時のみヒットさせます
+ * Wikipedia 日本語版 API で位置情報付きの神社・寺院記事を検索（4.5秒タイムアウト・略称再検索対応）
  */
 async function searchViaWikipediaApi(cleanName, cleanArea = '', signal = null) {
-  try {
-    const q = cleanArea ? `${cleanName} ${cleanArea}` : cleanName;
+  const runWikiQuery = async (searchStr) => {
     const url = `https://ja.wikipedia.org/w/api.php?origin=*&action=query&generator=search&gsrsearch=${encodeURIComponent(
-      q
-    )}&gsrlimit=20&prop=coordinates|extracts&exintro=1&explaintext=1&exchars=160&format=json`;
+      searchStr
+    )}&gsrlimit=20&prop=coordinates|extracts&exintro=1&explaintext=1&exchars=320&format=json`;
 
-    const res = await fetchWithTimeout(url, {}, 2200, signal);
+    const res = await fetchWithTimeout(url, {}, 4500, signal);
     if (!res.ok) return [];
     const data = await res.json();
     const pages = Object.values(data?.query?.pages || {});
 
     const normQuery = normalizeShrineText(cleanName);
-    const results = [];
+    const out = [];
     for (const p of pages) {
       const rawTitle = (p.title || '').trim();
       const coords = p.coordinates?.[0];
@@ -552,7 +550,6 @@ async function searchViaWikipediaApi(cleanName, cleanArea = '', signal = null) {
       const extract = (p.extract || '').trim();
       const cleanSpotName = rawTitle.replace(/\s*[（(].*?[）)]\s*/g, '').trim();
 
-      // 県・市・公園・病院・駅などの非社寺記事を厳格除外
       if (!isReligiousPlaceName(cleanSpotName)) continue;
       if (
         /(?:日本の県|日本の市|中心業務地区|繁華街|遊園地|都市公園|公立病院|鉄道駅|公会堂)/.test(
@@ -562,7 +559,6 @@ async function searchViaWikipediaApi(cleanName, cleanArea = '', signal = null) {
         continue;
       }
 
-      // 名称一致、または通称・別称として本文に検索語が明記された場合のみ採用（単なる関連寺社の混入を防止）
       const tier = getNameMatchTier(cleanSpotName, normQuery);
       const isAliasMatch = cleanName.length >= 2 && extract.includes(cleanName);
       if (tier === 0 && !isAliasMatch) {
@@ -586,7 +582,7 @@ async function searchViaWikipediaApi(cleanName, cleanArea = '', signal = null) {
       }
 
       const type = inferSpotTypeFromName(cleanSpotName);
-      results.push({
+      out.push({
         id: `wiki-search-${p.pageid}`,
         name: cleanSpotName,
         type,
@@ -600,16 +596,26 @@ async function searchViaWikipediaApi(cleanName, cleanArea = '', signal = null) {
         source: 'Wikipedia社寺検索'
       });
     }
+    return out;
+  };
 
-    return results;
+  try {
+    const q = cleanArea ? `${cleanName} ${cleanArea}` : cleanName;
+    const first = await runWikiQuery(q);
+    if (first.length > 0 || signal?.aborted) return first;
+
+    // 「生田」「厳島」のように「神社/寺」なしで検索して0件だった場合は「神社」を添えて1回再検索
+    if (!isReligiousPlaceName(cleanName)) {
+      return await runWikiQuery(`${q} 神社`);
+    }
+    return [];
   } catch {
     return [];
   }
 }
 
 /**
- * OpenStreetMap Nominatim API による周辺＆全国検索（看板・案内板・病院等の非社寺を厳格除外）
- * ★レート制限(1req/s)による遅延を防ぐため、viewbox優先付き全国検索の単一リクエスト＋2.4秒タイムアウトに最適化
+ * OpenStreetMap Nominatim API による周辺＆全国検索（5.5秒タイムアウト・略称フォールバック対応）
  */
 async function searchViaNominatimApi(
   cleanName,
@@ -618,56 +624,52 @@ async function searchViaNominatimApi(
   baseLng,
   signal = null
 ) {
-  try {
-    const primaryQuery = cleanArea ? `${cleanName} ${cleanArea}` : cleanName;
+  const excludedCategories = new Set([
+    'highway',
+    'railway',
+    'boundary',
+    'place',
+    'shop',
+    'office',
+    'landuse',
+    'natural',
+    'waterway'
+  ]);
+  const excludedTypes = new Set([
+    'board',
+    'information',
+    'guidepost',
+    'memorial',
+    'bench',
+    'station',
+    'bus_stop',
+    'convenience',
+    'hospital',
+    'school',
+    'park',
+    'artwork',
+    'monument'
+  ]);
 
-    const viewbox = `${(baseLng - 1.5).toFixed(4)},${(baseLat + 1.5).toFixed(4)},${(
-      baseLng + 1.5
-    ).toFixed(4)},${(baseLat - 1.5).toFixed(4)}`;
+  const viewbox = `${(baseLng - 1.5).toFixed(4)},${(baseLat + 1.5).toFixed(4)},${(
+    baseLng + 1.5
+  ).toFixed(4)},${(baseLat - 1.5).toFixed(4)}`;
 
-    // bounded=1を付けずにviewboxを渡すことで、1回のリクエストで近隣優先＋全国検索を高速両立
+  const queryNominatim = async (qStr) => {
     const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&dedupe=0&countrycodes=jp&viewbox=${viewbox}&limit=25&accept-language=ja&q=${encodeURIComponent(
-      primaryQuery
+      qStr
     )}`;
-
     const res = await fetchWithTimeout(
       url,
       { headers: { 'Accept-Language': 'ja' } },
-      2400,
+      5500,
       signal
     );
     if (!res.ok) return [];
     const items = await res.json();
     if (!Array.isArray(items)) return [];
 
-    const excludedCategories = new Set([
-      'highway',
-      'railway',
-      'boundary',
-      'place',
-      'shop',
-      'office',
-      'landuse',
-      'natural',
-      'waterway'
-    ]);
-    const excludedTypes = new Set([
-      'board',
-      'information',
-      'guidepost',
-      'memorial',
-      'bench',
-      'station',
-      'bus_stop',
-      'convenience',
-      'hospital',
-      'school',
-      'park',
-      'artwork',
-      'monument'
-    ]);
-
-    const results = [];
+    const out = [];
     for (const item of items) {
       const lat = parseFloat(item.lat);
       const lng = parseFloat(item.lon);
@@ -711,7 +713,7 @@ async function searchViaNominatimApi(
       }
 
       const type = inferSpotTypeFromName(rawName);
-      results.push({
+      out.push({
         id: `nom-${item.place_id}`,
         name: rawName,
         type,
@@ -724,101 +726,134 @@ async function searchViaNominatimApi(
         source: '全国マップ検索'
       });
     }
+    return out;
+  };
 
-    return results;
+  try {
+    const primaryQuery = cleanArea ? `${cleanName} ${cleanArea}` : cleanName;
+    const first = await queryNominatim(primaryQuery);
+    if (first.length > 0 || signal?.aborted) return first;
+
+    // 駅や地名ばかり返って社寺が0件になった場合、「神社」を添えて1回再検索
+    if (!isReligiousPlaceName(cleanName)) {
+      return await queryNominatim(`${primaryQuery} 神社`);
+    }
+    return [];
   } catch {
     return [];
   }
 }
 
 /**
- * Gemini + Google検索・Googleマップ連携によるフォールバック検索（通称・略称・マイナー社寺向け・3.5秒タイムアウト）
+ * Gemini + Google検索・Googleマップ連携によるフォールバック検索（8秒タイムアウト・思考パート除外・ヘッダー認証対応）
  */
 async function searchViaGeminiGoogleMaps(cleanName, cleanArea = '', signal = null) {
   const apiKey = getGeminiApiKey();
   if (!apiKey || cleanName.length < 2) return [];
 
-  try {
-    const modelId = getGeminiModel() || 'gemini-4-hydrogen';
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      modelId
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    const prompt = `
+  const prompt = `
 あなたは日本のGoogleマップ・神社仏閣データベースの検索エンジンです。
 ユーザーが検索したキーワード「${cleanName}」${cleanArea ? `（地域指定: ${cleanArea}）` : ''}に一致・関連する日本国内の実在する神社・寺院を、Googleマップで検索したときに上位に出る有名なものから順に最大8件挙げてください。
 ※通称・別名・読み仮名・略称（例：「三輪明神/おおみわ」→大神神社、「お伊勢さん」→伊勢神宮、「えべっさん」→西宮神社/今宮戎神社など）もすべて正式名称と正確な所在地・緯度経度（lat, lng）に変換してJSON配列で返してください。
 `;
 
-    const schema = {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          name: {
-            type: 'STRING',
-            description: 'Googleマップ上の正式な神社・寺院名'
-          },
-          type: { type: 'STRING', enum: ['shrine', 'temple'] },
-          prefecture: {
-            type: 'STRING',
-            description: '都道府県名（例：奈良県、京都府、兵庫県など）'
-          },
-          address: {
-            type: 'STRING',
-            description: '都道府県から始まる詳しい住所'
-          },
-          lat: { type: 'NUMBER', description: '正確な緯度（北緯）' },
-          lng: { type: 'NUMBER', description: '正確な経度（東経）' }
+  const schema = {
+    type: 'ARRAY',
+    items: {
+      type: 'OBJECT',
+      properties: {
+        name: {
+          type: 'STRING',
+          description: 'Googleマップ上の正式な神社・寺院名'
         },
-        required: ['name', 'type', 'prefecture', 'address', 'lat', 'lng']
-      }
-    };
-
-    const res = await fetchWithTimeout(
-      endpoint,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-            responseSchema: schema
-          }
-        })
+        type: { type: 'STRING', enum: ['shrine', 'temple'] },
+        prefecture: {
+          type: 'STRING',
+          description: '都道府県名（例：奈良県、京都府、兵庫県など）'
+        },
+        address: {
+          type: 'STRING',
+          description: '都道府県から始まる詳しい住所'
+        },
+        lat: { type: 'NUMBER', description: '正確な緯度（北緯）' },
+        lng: { type: 'NUMBER', description: '正確な経度（東経）' }
       },
-      3500,
-      signal
-    );
+      required: ['name', 'type', 'prefecture', 'address', 'lat', 'lng']
+    }
+  };
 
-    if (!res.ok) return [];
-    const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-    const parsed = JSON.parse(text);
-    if (!Array.isArray(parsed)) return [];
+  const modelsToTry = [
+    'gemini-3.8-flash',
+    getGeminiModel(),
+    'gemini-3.5-flash-lite'
+  ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
 
-    return parsed
-      .filter((p) => p && typeof p.lat === 'number' && typeof p.lng === 'number')
-      .map((p, i) => ({
-        id: `gmap-ai-${p.lat.toFixed(4)}-${p.lng.toFixed(4)}-${i}`,
-        name: p.name,
-        type: p.type || inferSpotTypeFromName(p.name),
-        prefecture: ALL_PREFECTURES.includes(p.prefecture)
-          ? p.prefecture
-          : extractPrefectureFromSpot(p),
-        address: p.address || p.prefecture,
-        lat: p.lat,
-        lng: p.lng,
-        denomination: p.type === 'temple' ? '仏教（有名寺院）' : '神道（有名神社）',
-        sampleGoshuin: buildDefaultSampleGoshuin(p.name, p.type),
-        isFamousMatch: true,
-        source: 'GoogleマップAI検索'
-      }));
-  } catch {
-    return [];
+  for (const modelId of modelsToTry) {
+    if (signal?.aborted) return [];
+    try {
+      const cleanModel = String(modelId).replace(/^models\//i, '');
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        cleanModel
+      )}:generateContent`;
+
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: schema
+            }
+          })
+        },
+        8000,
+        signal
+      );
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const rawText = parts
+        .filter((p) => p && !p.thought && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      if (!rawText) continue;
+
+      const parsed = JSON.parse(rawText);
+      if (!Array.isArray(parsed)) continue;
+
+      return parsed
+        .filter((p) => p && typeof p.lat === 'number' && typeof p.lng === 'number')
+        .map((p, i) => ({
+          id: `gmap-ai-${p.lat.toFixed(4)}-${p.lng.toFixed(4)}-${i}`,
+          name: p.name,
+          type: p.type || inferSpotTypeFromName(p.name),
+          prefecture: ALL_PREFECTURES.includes(p.prefecture)
+            ? p.prefecture
+            : extractPrefectureFromSpot(p),
+          address: p.address || p.prefecture,
+          lat: p.lat,
+          lng: p.lng,
+          denomination: p.type === 'temple' ? '仏教（有名寺院）' : '神道（有名神社）',
+          sampleGoshuin: buildDefaultSampleGoshuin(p.name, p.type),
+          isFamousMatch: true,
+          source: 'GoogleマップAI検索'
+        }));
+    } catch {
+      // 次のモデルへフォールバック
+    }
   }
+  return [];
 }
 
 const PREF_EXTRACT_RE = /(?:北海道|東京都|(?:京都|大阪)府|.{2,3}県)/;
@@ -1460,8 +1495,10 @@ export async function searchShrineCandidatesByName(
       c.address ? c : { ...c, address: c.prefecture || '' }
     );
 
-  // 1. アプリ内登録済みスポット（0ms即座にヒット）
-  for (const s of localSpots || []) {
+  // 1. アプリ内登録済みスポット ＋ 検索専用内蔵辞書（SEED_SPOTS：マップピンには出さず検索ヒット率向上のみに使用）
+  const combinedLocalDict = [...(localSpots || []), ...(SEED_SPOTS || [])];
+  for (const s of combinedLocalDict) {
+    if (!s?.name) continue;
     const normSpotName = normalizeShrineText(s.name);
     const matchName =
       s.name.includes(cleanName) ||
@@ -1487,7 +1524,8 @@ export async function searchShrineCandidatesByName(
         lng: s.lng,
         denomination: s.denomination || (s.type === 'temple' ? '仏教' : '神道'),
         sampleGoshuin: s.sampleGoshuin,
-        source: '周辺・登録スポット'
+        isFamousMatch: Boolean(s.isSeed),
+        source: s.isSeed ? '定番社寺辞書' : '周辺・登録スポット'
       });
     }
   }

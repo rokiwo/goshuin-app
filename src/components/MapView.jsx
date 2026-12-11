@@ -345,6 +345,17 @@ export default function MapView({
       setSearchResults(ownMatches);
     }
 
+    const mergeWithOwn = (list) => {
+      const merged = [];
+      const seen = new Set();
+      for (const item of [...ownMatches, ...(list || [])]) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        merged.push(item);
+      }
+      return merged;
+    };
+
     const timer = setTimeout(async () => {
       try {
         const curUser = userLocationRef.current;
@@ -357,21 +368,13 @@ export default function MapView({
             signal: controller.signal,
             onPartialResults: (partial) => {
               if (!cancelled && Array.isArray(partial) && partial.length > 0) {
-                setSearchResults(partial);
+                setSearchResults(mergeWithOwn(partial));
               }
             }
           }
         );
         if (!cancelled) {
-          // 自分の登録済みスポットを最上位に保ちつつ重複除去
-          const merged = [];
-          const seen = new Set();
-          for (const item of [...ownMatches, ...list]) {
-            if (!item?.id || seen.has(item.id)) continue;
-            seen.add(item.id);
-            merged.push(item);
-          }
-          setSearchResults(merged);
+          setSearchResults(mergeWithOwn(list));
         }
       } catch {
         if (!cancelled) {
@@ -382,7 +385,7 @@ export default function MapView({
           setIsSearchingName(false);
         }
       }
-    }, isAddrQuery ? 120 : 180);
+    }, isAddrQuery ? 180 : 340);
 
     return () => {
       cancelled = true;

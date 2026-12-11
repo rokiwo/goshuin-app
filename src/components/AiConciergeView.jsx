@@ -221,6 +221,7 @@ export default function AiConciergeView({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setIsQuickSearching(true);
 
     const timer = setTimeout(async () => {
@@ -229,7 +230,15 @@ export default function AiConciergeView({
           q,
           quickAreaFilter.trim(),
           spotsRef.current,
-          userLocationRef.current
+          userLocationRef.current,
+          {
+            signal: controller.signal,
+            onPartialResults: (partial) => {
+              if (!cancelled && Array.isArray(partial) && partial.length > 0) {
+                setQuickCandidates(partial);
+              }
+            }
+          }
         );
         if (!cancelled) {
           setQuickCandidates(list);
@@ -243,10 +252,11 @@ export default function AiConciergeView({
           setIsQuickSearching(false);
         }
       }
-    }, 280);
+    }, 360);
 
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [quickQuery, quickAreaFilter]);

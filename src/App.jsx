@@ -1071,6 +1071,49 @@ function AppContent({ activeTab, setActiveTab }) {
 }
 
 /**
+ * 予期せぬ描画エラー発生時に画面ブラックアウトを防ぎ、再読み込み案内を表示する安全ガード
+ */
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || '' };
+  }
+
+  componentDidCatch(error) {
+    console.error('App render error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen w-full bg-sumi text-washi flex items-center justify-center p-6">
+          <div className="w-full max-w-[360px] rounded-3xl bg-washi text-sumi border-2 border-kin p-6 text-center space-y-3 shadow-2xl">
+            <h2 className="font-serif font-black text-base text-shuiro">
+              画面の表示中にエラーが発生しました
+            </h2>
+            <p className="text-xs text-sumi-muted leading-relaxed">
+              保存されている御朱印データ・お気に入りは安全に保持されています。下のボタンで再読み込みしてください。
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full py-2.5 rounded-xl bg-shuiro text-washi font-serif font-bold text-xs shadow active:scale-95 transition"
+            >
+              アプリを再読み込みする
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/**
  * アプリのルートエントリーコンポーネント
  * 戻るボタン集中管理プロバイダー（BackHandlerProvider）で全体をラップ
  */
@@ -1078,8 +1121,10 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('map');
 
   return (
-    <BackHandlerProvider activeTab={activeTab} setActiveTab={setActiveTab}>
-      <AppContent activeTab={activeTab} setActiveTab={setActiveTab} />
-    </BackHandlerProvider>
+    <AppErrorBoundary>
+      <BackHandlerProvider activeTab={activeTab} setActiveTab={setActiveTab}>
+        <AppContent activeTab={activeTab} setActiveTab={setActiveTab} />
+      </BackHandlerProvider>
+    </AppErrorBoundary>
   );
 }
