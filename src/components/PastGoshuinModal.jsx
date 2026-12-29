@@ -30,7 +30,9 @@ import {
   getAllCustomGroupNames,
   formatLocalDateIso,
   toFiniteCoord,
-  findRegisteredSimilarSpots
+  findRegisteredSimilarSpots,
+  ALL_PREFECTURES,
+  extractPrefectureFromSpot
 } from '../db/database.js';
 import {
   extractPastGoshuinFromPhoto,
@@ -42,6 +44,7 @@ import {
   calcDistanceMeters
 } from '../services/shrineSearchService.js';
 import { geocodeJapaneseAddress } from '../services/accurateGeocoder.js';
+import MiniSpotMapPreview from './MiniSpotMapPreview.jsx';
 
 /**
  * すでに持っている過去の御朱印を「写真・日付・場所（寺社名・所在地）」で
@@ -75,7 +78,8 @@ export default function PastGoshuinModal({
   const [selectedPastSpot, setSelectedPastSpot] = useState(null);
   const [duplicateConfirmTarget, setDuplicateConfirmTarget] = useState(null);
 
-  // 全国社寺・同名神社の住所候補ステート
+  // 全国社寺・同名神社の住所候補ステート（家で登録するため「都道府県で厳格絞り込み」を最優先）
+  const [selectedPref, setSelectedPref] = useState('');
   const [areaFilter, setAreaFilter] = useState('');
   const [candidates, setCandidates] = useState([]);
   const [isSearchingCandidates, setIsSearchingCandidates] = useState(false);
@@ -112,6 +116,7 @@ export default function PastGoshuinModal({
       setMemoText('');
       memoAutoFilledRef.current = false;
       setGroupNameText('');
+      setSelectedPref('');
       setAreaFilter('');
       setCandidates([]);
       setSelectedCandidate(null);
@@ -143,6 +148,60 @@ export default function PastGoshuinModal({
   // 社寺名から巡拝グループ候補を算出
   const suggestedGroup = suggestGroupNameForSpot(spotName);
 
+  // ★直近・よく行く都道府県チップ（前回登録県 → 履歴/お気に入り頻度順）
+  const quickPrefChips = useMemo(() => {
+    const counts = new Map();
+    const bump = (pref, w = 1) => {
+      if (pref && pref !== '未分類' && ALL_PREFECTURES.includes(pref)) {
+        counts.set(pref, (counts.get(pref) || 0) + w);
+      }
+    };
+    let lastPref = '';
+    try {
+      lastPref = localStorage.getItem('goshuin_last_pref_v1') || '';
+    } catch {}
+    if (lastPref) bump(lastPref, 100);
+    (allVisits || []).forEach((v) => bump(extractPrefectureFromSpot(v), 2));
+    (favorites || []).forEach((f) => bump(f.prefecture || extractPrefectureFromSpot(f), 3));
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([pref]) => pref);
+  }, [allVisits, favorites, isOpen]);
+
+  const lastUsedPref = useMemo(() => {
+    try {
+      return localStorage.getItem('goshuin_last_pref_v1') || '';
+    } catch {
+      return '';
+    }
+  }, [isOpen]);
+
+  // ★「行きたい（未参拝）」リストからワンタップで選べるクイック候補（家で登録する時の最強ショートカット）
+  const unvisitedFavoritePicks = useMemo(() => {
+    const visitedIds = new Set(
+      (allVisits || []).filter((v) => v && v.visited).map((v) => v.placeId || v.spotId)
+    );
+    return (favorites || [])
+      .filter((f) => f && f.spotId && !visitedIds.has(f.spotId))
+      .filter((f) => {
+        if (!selectedPref) return true;
+        const p = f.prefecture || extractPrefectureFromSpot(f);
+        return p === selectedPref;
+      })
+      .slice(0, 12);
+  }, [favorites, allVisits, selectedPref]);
+
+  // 厳格な都道府県フィルタ（選択されている県と一致する候補のみ残す）
+  const filterBySelectedPref = (list) => {
+    if (!selectedPref) return list;
+    return (list || []).filter((cand) => {
+      const cp = cand.prefecture || extractPrefectureFromSpot(cand);
+      const addr = String(cand.address || '');
+      return cp === selectedPref || addr.includes(selectedPref);
+    });
+  };
+
   // ★過去にすでに登録済み（参拝済・お気に入り）の同じ名前・類似名の社寺候補をリアルタイム抽出
   const pastRegisteredMatches = useMemo(() => {
     const clean = spotName.trim();
@@ -165,7 +224,7 @@ export default function PastGoshuinModal({
       selectedPastSpot.visitDates?.includes(formattedTargetDate)
   );
 
-  // 神社・お寺の名前（または地域絞り込み）が入力されたら全国の同名社寺＆住所候補を「現在地から近い順」に自動検索
+  // 神社・お寺の名前（または都道府県・市区町村絞り込み）が入力されたら住所候補を自動検索
   useEffect(() => {
     if (!isOpen) return;
     const cleanName = spotName.trim();
@@ -178,25 +237,27 @@ export default function PastGoshuinModal({
     let cancelled = false;
     const controller = new AbortController();
     setIsSearchingCandidates(true);
+    const effectiveArea = [selectedPref, areaFilter.trim()].filter(Boolean).join(' ');
 
     const timer = setTimeout(async () => {
       try {
         const list = await searchShrineCandidatesByName(
           cleanName,
-          areaFilter.trim(),
+          effectiveArea,
           allSpotsRef.current,
           userLocationRef.current,
           {
             signal: controller.signal,
             onPartialResults: (partial) => {
               if (!cancelled && Array.isArray(partial) && partial.length > 0) {
-                setCandidates(partial);
+                const filteredPartial = filterBySelectedPref(partial);
+                if (filteredPartial.length > 0) setCandidates(filteredPartial);
               }
             }
           }
         );
         if (!cancelled) {
-          setCandidates(list);
+          setCandidates(filterBySelectedPref(list));
         }
       } catch {
         if (!cancelled) {
@@ -207,14 +268,14 @@ export default function PastGoshuinModal({
           setIsSearchingCandidates(false);
         }
       }
-    }, 360);
+    }, 320);
 
     return () => {
       cancelled = true;
       controller.abort();
       clearTimeout(timer);
     };
-  }, [spotName, areaFilter, isOpen]);
+  }, [spotName, selectedPref, areaFilter, isOpen]);
 
   if (!isOpen) return null;
 
@@ -317,6 +378,46 @@ export default function PastGoshuinModal({
     setSpotName(cand.name);
     setSpotType(cand.type || inferSpotTypeFromName(cand.name, spotType));
     setAddressText(cand.address || '');
+    const pref = cand.prefecture || extractPrefectureFromSpot(cand);
+    if (pref && pref !== '未分類' && ALL_PREFECTURES.includes(pref)) {
+      setSelectedPref(pref);
+    }
+  };
+
+  // ★行きたい（未参拝）リストからワンタップ選択（名前・住所・座標が100%一致）
+  const handlePickFavoriteSpot = (fav) => {
+    if (!fav) return;
+    const pref = fav.prefecture || extractPrefectureFromSpot(fav);
+    if (pref && pref !== '未分類' && ALL_PREFECTURES.includes(pref)) {
+      setSelectedPref(pref);
+    }
+    setSelectedPastSpot({
+      id: fav.spotId,
+      placeId: fav.spotId,
+      name: fav.name,
+      type: fav.type || 'shrine',
+      address: fav.address || '',
+      lat: fav.lat,
+      lng: fav.lng,
+      prefecture: pref,
+      isFavorite: true,
+      isVisited: false,
+      visitCount: 0,
+      visitDates: []
+    });
+    setSelectedCandidate({
+      id: fav.spotId,
+      name: fav.name,
+      type: fav.type || 'shrine',
+      address: fav.address || '',
+      prefecture: pref,
+      lat: fav.lat,
+      lng: fav.lng
+    });
+    setDuplicateConfirmTarget(null);
+    setSpotName(fav.name || '');
+    setSpotType(fav.type || inferSpotTypeFromName(fav.name || '', spotType));
+    setAddressText(fav.address || '');
   };
 
   // 手動で今すぐ候補を再検索するボタン用
@@ -324,14 +425,15 @@ export default function PastGoshuinModal({
     const cleanName = spotName.trim();
     if (!cleanName) return;
     setIsSearchingCandidates(true);
+    const effectiveArea = [selectedPref, areaFilter.trim()].filter(Boolean).join(' ');
     try {
       const list = await searchShrineCandidatesByName(
         cleanName,
-        areaFilter.trim(),
+        effectiveArea,
         allSpots,
         userLocation
       );
-      setCandidates(list);
+      setCandidates(filterBySelectedPref(list));
     } finally {
       setIsSearchingCandidates(false);
     }
@@ -567,10 +669,17 @@ export default function PastGoshuinModal({
         colors: ['#c93a40', '#c5a059', '#fcfaf2']
       });
 
+      // 次回以降（同じ日の2枚目登録）が爆速になるよう都道府県を記憶
+      const savedPref = extractPrefectureFromSpot(targetSpot) || selectedPref;
+      if (savedPref && savedPref !== '未分類' && ALL_PREFECTURES.includes(savedPref)) {
+        try { localStorage.setItem('goshuin_last_pref_v1', savedPref); } catch {}
+      }
+
       // フォームをリセットして閉じる
       setPhotoDataUrl(null);
       setSpotName('');
       setAddressText('');
+      setSelectedPref('');
       setAreaFilter('');
       setMemoText('');
       setGroupNameText('');
@@ -743,11 +852,102 @@ export default function PastGoshuinModal({
           </div>
 
           {/* 2. 神社・お寺の名前と全国の同名社寺・住所候補検索 */}
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <label className="font-serif font-bold text-sm flex items-center gap-1.5">
               <Sparkles className="w-4 h-4 text-kin-dark" />
-              2. 神社・お寺の名前（入力すると住所候補が出ます）
+              2. 場所をしぼって神社・お寺を選ぶ
             </label>
+
+            {/* ★家で登録する時の最重要UI：先に「都道府県」で厳格に絞り込む（同名社寺の場所違いを防止） */}
+            <div className="rounded-2xl border border-kin/50 bg-washi-dark/70 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-serif font-bold text-sumi flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                  <span>都道府県で絞る{selectedPref ? `（${selectedPref}のみ表示）` : ''}</span>
+                </span>
+                {selectedPref && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPref('')}
+                    className="text-[10px] font-bold text-shuiro underline shrink-0"
+                  >
+                    解除
+                  </button>
+                )}
+              </div>
+
+              {quickPrefChips.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                  {quickPrefChips.map((pref) => {
+                    const active = selectedPref === pref;
+                    const isLast = pref === lastUsedPref;
+                    return (
+                      <button
+                        key={pref}
+                        type="button"
+                        onClick={() => setSelectedPref(active ? '' : pref)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-serif font-bold whitespace-nowrap shrink-0 border transition ${
+                          active
+                            ? 'bg-shuiro text-washi border-shuiro shadow-sm'
+                            : 'bg-washi text-sumi border-kin/40 hover:border-shuiro/60'
+                        }`}
+                      >
+                        {isLast ? '前回:' : ''}{pref.replace(/(都|府|県)$/, '')}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <select
+                  value={selectedPref}
+                  onChange={(e) => setSelectedPref(e.target.value)}
+                  className="w-full rounded-xl border border-kin/40 bg-washi px-2.5 py-1.5 text-[11px] font-serif font-bold text-sumi focus:outline-none focus:border-shuiro"
+                >
+                  <option value="">全国（すべて表示）</option>
+                  {ALL_PREFECTURES.map((pref) => (
+                    <option key={pref} value={pref}>{pref}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={areaFilter}
+                  onChange={(e) => setAreaFilter(e.target.value)}
+                  placeholder="市区町村 (例: 明石市)"
+                  className="w-full min-w-0 rounded-xl border border-kin/40 bg-washi px-2.5 py-1.5 text-[11px] text-sumi focus:outline-none focus:border-shuiro"
+                />
+              </div>
+            </div>
+
+            {/* ★行きたい（未参拝）からワンタップ選択（名前・住所・ピン位置が100%一致） */}
+            {unvisitedFavoritePicks.length > 0 && (
+              <div className="space-y-1">
+                <span className="text-[10px] font-serif font-bold text-violet-800 flex items-center gap-1">
+                  <Star className="w-3 h-3 fill-amber-400 text-amber-500 shrink-0" />
+                  <span>★行きたいリストから1タップで選ぶ{selectedPref ? `（${selectedPref}）` : ''}</span>
+                </span>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                  {unvisitedFavoritePicks.map((fav) => {
+                    const isPicked = selectedPastSpot?.id === fav.spotId;
+                    return (
+                      <button
+                        key={fav.spotId}
+                        type="button"
+                        onClick={() => handlePickFavoriteSpot(fav)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-serif font-bold whitespace-nowrap shrink-0 border transition ${
+                          isPicked
+                            ? 'bg-violet-600 text-white border-violet-600 shadow-sm'
+                            : 'bg-violet-50 text-violet-900 border-violet-300 hover:bg-violet-100'
+                        }`}
+                      >
+                        {fav.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -933,43 +1133,32 @@ export default function PastGoshuinModal({
               </div>
             )}
 
-            {/* ★複数候補（同名神社・お寺の全国住所リスト・現在地から近い順）表示ボックス */}
+            {/* ★複数候補（同名神社・お寺の全国住所リスト）表示ボックス */}
             {spotName.trim().length >= 2 && (
               <div className="rounded-2xl border-2 border-kin/50 bg-washi-dark/90 p-3 space-y-2 shadow-inner">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="font-serif font-bold text-[11px] text-sumi flex items-center gap-1">
                     <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
                     <span>
-                      住所候補（現在地から近い順
-                      {candidates.length > 0 ? `・${candidates.length}件` : ''}）
+                      住所候補{selectedPref ? `（${selectedPref}のみ` : '（全国'}{candidates.length > 0 ? `・${candidates.length}件` : ''}）
                     </span>
                   </span>
-
-                  {/* 同名神社が全国にたくさんある場合の都道府県・市区町村絞り込みミニ入力 */}
-                  <input
-                    type="text"
-                    value={areaFilter}
-                    onChange={(e) => setAreaFilter(e.target.value)}
-                    placeholder="地域で絞込 (例: 兵庫)"
-                    className="w-32 min-w-0 rounded-lg border border-kin/40 bg-washi px-2 py-1 text-[11px] text-sumi focus:outline-none focus:border-shuiro"
-                  />
                 </div>
 
                 {isSearchingCandidates ? (
                   <div className="py-3 text-center text-[11px] text-sumi-muted flex items-center justify-center gap-1.5">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-shuiro" />
-                    <span>現在地周辺および全国の「{spotName.trim()}」を検索中...</span>
+                    <span>{selectedPref ? `${selectedPref}の` : '全国の'}「{spotName.trim()}」を検索中...</span>
                   </div>
                 ) : candidates.length === 0 ? (
                   <p className="text-[11px] text-sumi-muted py-1.5">
-                    一致する候補が見つかりませんでした。下の「4. 場所・住所」に直接入力して登録できます。
+                    {selectedPref
+                      ? `${selectedPref}で一致する候補が見つかりませんでした。「全国」に切り替えるか、下の「4. 場所・住所」に直接入力できます。`
+                      : '一致する候補が見つかりませんでした。上の都道府県や市区町村で絞るか、下の「4. 場所・住所」に直接入力できます。'}
                   </p>
                 ) : (
                   <>
-                    <p className="text-[10px] text-sumi-muted">
-                      ※現在地から近い順に表示しています。該当する場所をタップすると住所が自動入力されます：
-                    </p>
-                    <div className="max-h-44 overflow-y-auto space-y-1.5 pr-0.5">
+                    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
                       {candidates.map((cand) => {
                         const isSelected = selectedCandidate?.id === cand.id;
                         return (
@@ -993,18 +1182,13 @@ export default function PastGoshuinModal({
                                   {cand.type === 'shrine' ? '神社' : '寺院'}
                                 </span>
                                 {cand.prefecture && (
-                                  <span className="px-1.5 py-0.5 rounded bg-kin/20 text-sumi font-serif font-bold text-[10px]">
+                                  <span className="px-1.5 py-0.5 rounded bg-kin/25 text-sumi font-serif font-bold text-[10px]">
                                     {cand.prefecture}
                                   </span>
                                 )}
                                 <span className="font-serif font-bold text-xs text-sumi">
                                   {cand.name}
                                 </span>
-                                {cand.distanceLabel && (
-                                  <span className="text-[10px] font-semibold text-kin-dark bg-washi-dark px-1.5 py-0.2 rounded border border-kin/30">
-                                    現在地から {cand.distanceLabel}
-                                  </span>
-                                )}
                               </div>
                               <p className="text-[11px] text-sumi-muted mt-1 flex items-center gap-1 break-all">
                                 <MapPin className="w-3 h-3 text-shuiro shrink-0" />
@@ -1030,6 +1214,17 @@ export default function PastGoshuinModal({
                   </>
                 )}
               </div>
+            )}
+
+            {/* ★登録前のミニ地図プレビュー（選んだ場所が本当に合っているか1秒で目視確認！） */}
+            {selectedCandidate && Number.isFinite(Number(selectedCandidate.lat)) && Number.isFinite(Number(selectedCandidate.lng)) && (
+              <MiniSpotMapPreview
+                lat={selectedCandidate.lat}
+                lng={selectedCandidate.lng}
+                name={selectedCandidate.name || spotName}
+                address={selectedCandidate.address || addressText}
+                type={selectedCandidate.type || spotType}
+              />
             )}
           </div>
 
