@@ -89,6 +89,7 @@ export default function PastGoshuinModal({
   const [isAiReading, setIsAiReading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [addToAshiatoCalendar, setAddToAshiatoCalendar] = useState(false);
 
   const fileInputRef = useRef(null);
   const wasOpenRef = useRef(false);
@@ -122,6 +123,7 @@ export default function PastGoshuinModal({
       setSelectedCandidate(null);
       setSelectedPastSpot(null);
       setDuplicateConfirmTarget(null);
+      setAddToAshiatoCalendar(false);
       setErrorMsg('');
 
       const initialBook =
@@ -675,6 +677,27 @@ export default function PastGoshuinModal({
         try { localStorage.setItem('goshuin_last_pref_v1', savedPref); } catch {}
       }
 
+      // あしあと統合連携：裏でGoogleドライブ自動バックアップ予約 ＋ 希望時のみカレンダーへ参拝記録を追加
+      try {
+        if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'life-hub:goshuin-updated' }, window.location.origin);
+          if (addToAshiatoCalendar) {
+            window.parent.postMessage(
+              {
+                type: 'life-hub:add-goshuin-calendar-event',
+                name: targetSpot.name,
+                date: visitedDateIso,
+                address: targetSpot.address || '',
+                memo: memoText.trim()
+              },
+              window.location.origin
+            );
+          }
+        }
+      } catch {
+        // ignore
+      }
+
       // フォームをリセットして閉じる
       setPhotoDataUrl(null);
       setSpotName('');
@@ -687,6 +710,7 @@ export default function PastGoshuinModal({
       setSelectedCandidate(null);
       setSelectedPastSpot(null);
       setDuplicateConfirmTarget(null);
+      setAddToAshiatoCalendar(false);
       if (onRegistered) onRegistered(targetSpot, savedRecord);
       onClose();
     } catch (err) {
@@ -1392,6 +1416,21 @@ export default function PastGoshuinModal({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* あしあとカレンダー連携（任意・デフォルトOFF） */}
+          {typeof window !== 'undefined' && window.parent && window.parent !== window && (
+            <label className="flex items-center gap-2 px-3 py-2.5 rounded-xl bg-washi-dark/70 border border-kin/40 text-xs text-sumi cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={addToAshiatoCalendar}
+                onChange={(e) => setAddToAshiatoCalendar(e.target.checked)}
+                className="w-4 h-4 accent-[#c93a40] rounded shrink-0"
+              />
+              <span className="font-serif font-bold leading-snug">
+                📅 あしあとカレンダーにも「⛩️ {spotName.trim() || '〇〇'} 参拝」を追加
+              </span>
+            </label>
           )}
 
           {/* 登録ボタン */}

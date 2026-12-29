@@ -983,15 +983,6 @@ export default function AiConciergeView({
                   </h3>
                 </div>
               </div>
-
-              <button
-                type="button"
-                onClick={onOpenAiSettings}
-                className="px-2.5 py-1.5 rounded-xl bg-sumi-light border border-kin/40 text-[11px] text-washi flex items-center gap-1 hover:border-kin shrink-0"
-              >
-                <KeyRound className="w-3 h-3 text-kin" />
-                AI設定
-              </button>
             </div>
 
             {/* 移動手段の選択 */}

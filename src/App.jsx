@@ -3,15 +3,12 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import {
   BookOpen,
   MapPin,
-  KeyRound,
   PlusCircle,
-  Heart,
   HardDrive,
   Settings,
   Star,
   X,
-  CheckCircle2,
-  RefreshCw
+  CheckCircle2
 } from 'lucide-react';
 import { emitToast } from './utils/toast.js';
 import { db, getPlaceId, extractPrefectureFromSpot, toFiniteCoord } from './db/database.js';
@@ -22,7 +19,6 @@ import {
   detectPrefFromAddress,
   isLegacyAkashiFallbackCoord
 } from './services/accurateGeocoder.js';
-import { getGeminiApiKey } from './services/geminiService.js';
 import {
   getSavedCouplePasscode,
   syncCoupleGoshuinData,
@@ -32,10 +28,7 @@ import MapView from './components/MapView.jsx';
 import SpotBottomSheet from './components/SpotBottomSheet.jsx';
 import AlbumView from './components/AlbumView.jsx';
 import AiConciergeView from './components/AiConciergeView.jsx';
-import AiSettingsModal from './components/AiSettingsModal.jsx';
 import PastGoshuinModal from './components/PastGoshuinModal.jsx';
-import CoupleSyncModal from './components/CoupleSyncModal.jsx';
-import DataBackupModal from './components/DataBackupModal.jsx';
 import ExitConfirmModal from './components/ExitConfirmModal.jsx';
 import {
   BackHandlerProvider,
@@ -48,18 +41,12 @@ function AppContent({ activeTab, setActiveTab }) {
   const isIOS = React.useMemo(() => isIOSDevice(), []);
 
   // モーダル開閉ステート
-  const [isAiModalOpen, setIsAiModalOpen] = useState(false);
   const [isAddPastModalOpen, setIsAddPastModalOpen] = useState(false);
-  const [isCoupleModalOpen, setIsCoupleModalOpen] = useState(false);
-  const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
   const [toastState, setToastState] = useState(null);
   const toastTimerRef = useRef(null);
 
-  const [hasApiKey, setHasApiKey] = useState(() => Boolean(getGeminiApiKey()));
-  const [isCoupleConnected, setIsCoupleConnected] = useState(() =>
-    Boolean(getSavedCouplePasscode())
-  );
+  const isCoupleConnected = Boolean(getSavedCouplePasscode());
 
   // 現在地座標（GPS測位までの初期中心は兵庫県明石市周辺）
   const [userLocation, setUserLocation] = useState({
@@ -98,30 +85,9 @@ function AppContent({ activeTab, setActiveTab }) {
   });
 
   useBackHandler({
-    id: 'backup-modal',
-    isOpen: isBackupModalOpen,
-    onBack: () => setIsBackupModalOpen(false),
-    priority: 10
-  });
-
-  useBackHandler({
     id: 'add-past-modal',
     isOpen: isAddPastModalOpen,
     onBack: () => setIsAddPastModalOpen(false),
-    priority: 10
-  });
-
-  useBackHandler({
-    id: 'couple-modal',
-    isOpen: isCoupleModalOpen,
-    onBack: () => setIsCoupleModalOpen(false),
-    priority: 10
-  });
-
-  useBackHandler({
-    id: 'ai-settings-modal',
-    isOpen: isAiModalOpen,
-    onBack: () => setIsAiModalOpen(false),
     priority: 10
   });
 
@@ -440,9 +406,6 @@ function AppContent({ activeTab, setActiveTab }) {
     // 起動時：夫婦共有が有効なら先に同期してから座標修復、未接続なら即座標修復
     if (getSavedCouplePasscode()) {
       syncCoupleGoshuinData()
-        .then((res) => {
-          if (res.hasApiKeyNow) setHasApiKey(true);
-        })
         .catch(() => {})
         .finally(() => {
           runCoordinateRepair({ forceAll: false });
@@ -455,7 +418,6 @@ function AppContent({ activeTab, setActiveTab }) {
       if (document.visibilityState === 'visible' && getSavedCouplePasscode()) {
         syncCoupleIfConnectedThrottled(6000)
           .then((res) => {
-            if (res?.hasApiKeyNow) setHasApiKey(true);
             if (res?.ok) {
               runCoordinateRepair({ forceAll: false });
             }
@@ -489,18 +451,13 @@ function AppContent({ activeTab, setActiveTab }) {
   useEffect(() => {
     if (!isCoupleConnected) return;
     if (activeTab === 'concierge' || activeTab === 'album' || filterType === 'favorite') {
-      syncCoupleIfConnectedThrottled(5000)
-        .then((res) => {
-          if (res?.hasApiKeyNow) setHasApiKey(true);
-        })
-        .catch(() => {});
+      syncCoupleIfConnectedThrottled(5000).catch(() => {});
     }
   }, [activeTab, filterType, isCoupleConnected]);
 
   const handleQuickSyncCouple = useCallback(async () => {
     if (!getSavedCouplePasscode()) return { ok: false, skipped: true };
     const res = await syncCoupleGoshuinData();
-    if (res?.hasApiKeyNow) setHasApiKey(true);
     if (res?.ok) {
       emitToast(`共有データを最新にしました（${res.syncedAt}）`);
       runCoordinateRepair({ forceAll: false });
@@ -673,16 +630,10 @@ function AppContent({ activeTab, setActiveTab }) {
                 type="button"
                 onClick={() => setIsSettingsMenuOpen(true)}
                 className="relative py-1.5 px-2.5 rounded-xl bg-sumi-light border border-kin/50 text-washi text-[11px] font-serif font-bold flex items-center gap-1 active:scale-95 transition shadow whitespace-nowrap"
-                title="夫婦共有・AI設定・データ移行"
+                title="地図位置補正・あしあと統合設定"
               >
                 <Settings className="w-3.5 h-3.5 text-kin shrink-0" />
                 <span>設定</span>
-                {isCoupleConnected && (
-                  <span
-                    className="w-2 h-2 rounded-full bg-pink-400 border border-sumi absolute -top-0.5 -right-0.5"
-                    title="夫婦共有オン"
-                  />
-                )}
               </button>
             </div>
           </div>
@@ -740,7 +691,6 @@ function AppContent({ activeTab, setActiveTab }) {
                 setPastModalDefaultBookId(typeof bookId === 'string' ? bookId : '');
                 setIsAddPastModalOpen(true);
               }}
-              onOpenBackupModal={() => setIsBackupModalOpen(true)}
             />
           )}
         </main>
@@ -912,6 +862,13 @@ function AppContent({ activeTab, setActiveTab }) {
                     : prev
                 );
               }
+              try {
+                if (window.parent && window.parent !== window) {
+                  window.parent.postMessage({ type: 'life-hub:goshuin-updated' }, window.location.origin);
+                }
+              } catch {
+                // ignore
+              }
             }}
             onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
           />
@@ -931,37 +888,6 @@ function AppContent({ activeTab, setActiveTab }) {
           userLocation={userLocation}
           onRegistered={() => setActiveTab('album')}
           onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
-        />
-
-        <CoupleSyncModal
-          isOpen={isCoupleModalOpen}
-          onClose={() => setIsCoupleModalOpen(false)}
-          onSyncSuccess={(res) => {
-            setIsCoupleConnected(!res.disconnected);
-            if (res.hasApiKeyNow) setHasApiKey(true);
-            if (!res.disconnected) {
-              runCoordinateRepair({ forceAll: false });
-            }
-          }}
-        />
-
-        <AiSettingsModal
-          isOpen={isAiModalOpen}
-          onClose={() => setIsAiModalOpen(false)}
-          onUpdated={(hasKey) => setHasApiKey(hasKey)}
-        />
-
-        <DataBackupModal
-          isOpen={isBackupModalOpen}
-          onClose={() => setIsBackupModalOpen(false)}
-          totalVisits={visitedCount}
-          totalBooks={(goshuinBooks || []).length}
-          onImportSuccess={() => {
-            setIsCoupleConnected(Boolean(getSavedCouplePasscode()));
-            setHasApiKey(Boolean(getGeminiApiKey()));
-            runCoordinateRepair({ forceAll: false });
-            setActiveTab('album');
-          }}
         />
 
         {/* どこからでもアプリを終了しようとした際に表示される確認アナウンス */}

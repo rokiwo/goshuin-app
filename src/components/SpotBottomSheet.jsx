@@ -1047,6 +1047,37 @@ export default function SpotBottomSheet({
               />
             </div>
 
+            {isVisited && typeof window !== 'undefined' && window.parent && window.parent !== window && (
+              <div className="pt-2 border-t border-washi-border">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const dateKey = parseVisitedDateKey({ visitedDate: visitedDateText });
+                    const isoDate = dateKey && dateKey !== '9999-12-31' ? dateKey : '';
+                    try {
+                      window.parent.postMessage(
+                        {
+                          type: 'life-hub:add-goshuin-calendar-event',
+                          name: spot.name,
+                          date: isoDate,
+                          address: spot.address || '',
+                          memo: (memoText || '').trim()
+                        },
+                        window.location.origin
+                      );
+                      emitToast(`📅 あしあとカレンダーへ「⛩️ ${spot.name} 参拝」を送信しました`);
+                    } catch {
+                      emitToast('カレンダー連携に失敗しました', 'warn');
+                    }
+                  }}
+                  className="w-full py-2 px-3 rounded-xl bg-washi border border-kin/70 hover:border-shuiro text-sumi font-serif font-bold text-[11px] flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                  <span>あしあとカレンダーに「⛩️ {spot.name} 参拝」を追加</span>
+                </button>
+              </div>
+            )}
+
             {/* ★納める実物御朱印帳（冊）の選択 */}
             <div className="pt-2 border-t border-washi-border space-y-1.5 text-xs">
               <label className="font-serif font-bold text-sumi flex items-center gap-1.5">
