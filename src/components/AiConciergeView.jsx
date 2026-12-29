@@ -62,6 +62,7 @@ export default function AiConciergeView({
   onSelectSpotOnMap,
   onShowPrefectureFavoritesOnMap,
   onOpenAiSettings,
+  onOpenGeminiImport,
   isCoupleConnected = false,
   onQuickSyncCouple
 }) {
@@ -478,6 +479,21 @@ export default function AiConciergeView({
                 </button>
               )}
             </div>
+
+            {/* ✨ Gemini・Googleマップから一括取込ボタン */}
+            {onOpenGeminiImport && (
+              <button
+                type="button"
+                onClick={onOpenGeminiImport}
+                className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-sumi to-sumi-light border border-kin/70 text-washi font-serif font-bold text-xs flex items-center justify-between gap-2 shadow-sm active:scale-[0.99] transition"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-kin shrink-0" />
+                  <span className="truncate">Gemini・Googleマップから一括取込</span>
+                </span>
+                <span className="text-[10px] text-kin font-bold shrink-0">コピペ登録 →</span>
+              </button>
+            )}
 
             {/* 神社クイック検索＆お気に入り追加バー */}
             <div className="space-y-1.5">

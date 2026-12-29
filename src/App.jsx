@@ -8,7 +8,8 @@ import {
   Settings,
   Star,
   X,
-  CheckCircle2
+  CheckCircle2,
+  Sparkles
 } from 'lucide-react';
 import { emitToast } from './utils/toast.js';
 import { db, getPlaceId, extractPrefectureFromSpot, toFiniteCoord } from './db/database.js';
@@ -29,6 +30,7 @@ import SpotBottomSheet from './components/SpotBottomSheet.jsx';
 import AlbumView from './components/AlbumView.jsx';
 import AiConciergeView from './components/AiConciergeView.jsx';
 import PastGoshuinModal from './components/PastGoshuinModal.jsx';
+import GeminiSpotImportModal from './components/GeminiSpotImportModal.jsx';
 import ExitConfirmModal from './components/ExitConfirmModal.jsx';
 import {
   BackHandlerProvider,
@@ -42,6 +44,7 @@ function AppContent({ activeTab, setActiveTab }) {
 
   // モーダル開閉ステート
   const [isAddPastModalOpen, setIsAddPastModalOpen] = useState(false);
+  const [isGeminiImportOpen, setIsGeminiImportOpen] = useState(false);
   const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
   const [toastState, setToastState] = useState(null);
   const toastTimerRef = useRef(null);
@@ -89,6 +92,13 @@ function AppContent({ activeTab, setActiveTab }) {
     isOpen: isAddPastModalOpen,
     onBack: () => setIsAddPastModalOpen(false),
     priority: 10
+  });
+
+  useBackHandler({
+    id: 'gemini-import-modal',
+    isOpen: isGeminiImportOpen,
+    onBack: () => setIsGeminiImportOpen(false),
+    priority: 11
   });
 
   useBackHandler({
@@ -675,6 +685,7 @@ function AppContent({ activeTab, setActiveTab }) {
               onSelectSpotOnMap={handleSelectSpot}
               onShowPrefectureFavoritesOnMap={handleShowPrefectureFavoritesOnMap}
               onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
+              onOpenGeminiImport={() => setIsGeminiImportOpen(true)}
               isCoupleConnected={isCoupleConnected}
               onQuickSyncCouple={handleQuickSyncCouple}
             />
@@ -763,7 +774,7 @@ function AppContent({ activeTab, setActiveTab }) {
           </div>
         </nav>
 
-        {/* ⚙ 設定ボトムメニュー（夫婦共有・AI設定・データ移行を集約） */}
+        {/* ⚙ 設定ボトムメニュー（地図補正・取込・統合案内） */}
         {isSettingsMenuOpen && (
           <div className="fixed inset-0 z-[1300] flex items-end justify-center">
             <div
@@ -786,6 +797,30 @@ function AppContent({ activeTab, setActiveTab }) {
               </div>
 
               <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsMenuOpen(false);
+                    setIsGeminiImportOpen(true);
+                  }}
+                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-amber-500 flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-sumi text-kin flex items-center justify-center shrink-0">
+                      <Sparkles className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-serif font-bold text-xs text-sumi">
+                        Gemini・Googleマップから一括取込
+                      </p>
+                      <p className="text-[10px] text-sumi-muted truncate">
+                        調べた神社リストを「★行きたい」へまとめて登録
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[10px] text-shuiro font-bold shrink-0">開く →</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => {
@@ -888,6 +923,19 @@ function AppContent({ activeTab, setActiveTab }) {
           userLocation={userLocation}
           onRegistered={() => setActiveTab('album')}
           onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
+        />
+
+        <GeminiSpotImportModal
+          isOpen={isGeminiImportOpen}
+          onClose={() => setIsGeminiImportOpen(false)}
+          favorites={favoriteRecords || []}
+          allVisits={visitRecords || []}
+          onImported={({ prefecture }) => {
+            setActiveTab('concierge');
+            if (prefecture) {
+              setSelectedMapPrefecture(prefecture);
+            }
+          }}
         />
 
         {/* どこからでもアプリを終了しようとした際に表示される確認アナウンス */}
