@@ -229,8 +229,10 @@ async function decryptVaultPayload(payload) {
  */
 export function isValidCouplePasscodeClient(rawCode) {
   if (!rawCode || typeof rawCode !== 'string') return false;
-  const cleaned = rawCode
-    .trim()
+  const trimmed = rawCode.trim();
+  if (!trimmed) return false;
+  const cleaned = trimmed
+    .toLowerCase()
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .replace(/[年月\/\-]/g, '.')
     .replace(/日/g, '');
@@ -242,9 +244,24 @@ export function isValidCouplePasscodeClient(rawCode) {
     '2026.7.31',
     '2026.07.31',
     '2026731',
-    '20260731'
+    '20260731',
+    'yutosaya',
+    'ゆうとさや'
   ]);
-  return validCodes.has(cleaned);
+  if (validCodes.has(cleaned)) return true;
+  // あしあと本体で認証済みの合言葉と一致していれば許可
+  try {
+    const rawHub = localStorage.getItem('ashiato_hub_config_v1');
+    if (rawHub) {
+      const parsed = JSON.parse(rawHub);
+      if (parsed && typeof parsed.passcode === 'string' && parsed.passcode.trim() === trimmed) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 /**
