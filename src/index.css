@@ -51,6 +51,17 @@ html[data-platform="ios"] .safe-modal-sheet {
   max-height: calc(100dvh - max(4.25rem, calc(env(safe-area-inset-top, 48px) + 1rem))) !important;
 }
 
+/* あしあと全画面オーバーレイ（iframe）内では親バーが既にノッチ余白を確保しているため、iOSの二重余白を解消 */
+html[data-embedded="true"] .safe-top-header {
+  padding-top: 0.45rem !important;
+}
+html[data-embedded="true"] .safe-top-overlay {
+  padding-top: 0.5rem !important;
+}
+html[data-embedded="true"] .safe-modal-sheet {
+  max-height: 92dvh !important;
+}
+
 /* 和紙テクスチャ風の微細な背景パターン */
 .washi-pattern {
   background-color: #fcfaf2;
