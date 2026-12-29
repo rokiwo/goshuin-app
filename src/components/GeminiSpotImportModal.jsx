@@ -16,7 +16,7 @@ import {
 import { saveFavoriteSpot } from '../db/database.js';
 import { emitToast } from '../utils/toast.js';
 import {
-  GOSHUIN_GEMINI_PROMPT,
+  buildGoshuinGeminiPrompt,
   parseGoshuinImportText,
   resolveImportedSpot
 } from '../utils/goshuinImportParser.js';
@@ -33,6 +33,7 @@ export default function GeminiSpotImportModal({
   allVisits = [],
   onImported
 }) {
+  const [searchCondition, setSearchCondition] = useState('');
   const [rawText, setRawText] = useState('');
   const [isParsing, setIsParsing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -73,9 +74,14 @@ export default function GeminiSpotImportModal({
   };
 
   const handleCopyPromptAndOpenGemini = async () => {
+    const promptText = buildGoshuinGeminiPrompt(searchCondition);
     try {
-      await navigator.clipboard.writeText(GOSHUIN_GEMINI_PROMPT);
-      emitToast('✨ Gemini用プロンプトをコピーしました！そのまま貼り付けてください');
+      await navigator.clipboard.writeText(promptText);
+      emitToast(
+        searchCondition.trim()
+          ? '✨ 条件入りプロンプトをコピーしました！Geminiに貼ってそのまま送信してください'
+          : '✨ Gemini用プロンプトをコピーしました！条件を書き足して送信してください'
+      );
     } catch {
       emitToast('Geminiを開きます（プロンプトの手動コピーが必要です）', 'warn');
     }
@@ -87,8 +93,9 @@ export default function GeminiSpotImportModal({
   };
 
   const handleCopyPromptOnly = async () => {
+    const promptText = buildGoshuinGeminiPrompt(searchCondition);
     try {
-      await navigator.clipboard.writeText(GOSHUIN_GEMINI_PROMPT);
+      await navigator.clipboard.writeText(promptText);
       emitToast('📋 Gemini用プロンプトをコピーしました');
     } catch {
       setErrorMsg('クリップボードへのコピーに失敗しました。');
@@ -211,6 +218,7 @@ export default function GeminiSpotImportModal({
       }
 
       emitToast(`★ ${savedCount}件を「行きたい」リストへ登録しました！`);
+      setSearchCondition('');
       setRawText('');
       setItems([]);
       setExpandedMapIdx(null);
@@ -261,6 +269,13 @@ export default function GeminiSpotImportModal({
               <Sparkles className="w-3.5 h-3.5 text-shuiro shrink-0" />
               <span>1. Geminiで調べてコードブロックを作成</span>
             </p>
+            <input
+              type="text"
+              value={searchCondition}
+              onChange={(e) => setSearchCondition(e.target.value)}
+              placeholder="調べたいエリア・条件（例: 姫路市周辺で5件、駐車場あり）"
+              className="w-full rounded-xl border border-kin/60 bg-washi-dark/50 px-2.5 py-2 text-xs text-sumi focus:outline-none focus:border-shuiro"
+            />
             <div className="flex gap-1.5">
               <button
                 type="button"
@@ -268,7 +283,11 @@ export default function GeminiSpotImportModal({
                 className="flex-1 py-2 px-3 rounded-xl bg-sumi text-kin border border-kin/60 font-serif font-bold text-[11px] flex items-center justify-center gap-1.5 shadow active:scale-95 transition"
               >
                 <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                <span>プロンプトをコピーしてGeminiを開く</span>
+                <span>
+                  {searchCondition.trim()
+                    ? 'この条件でコピーしてGeminiを開く'
+                    : 'プロンプトをコピーしてGeminiを開く'}
+                </span>
               </button>
               <button
                 type="button"
@@ -280,7 +299,7 @@ export default function GeminiSpotImportModal({
               </button>
             </div>
             <p className="text-[10px] text-sumi-muted leading-relaxed">
-              ※ あしあとの「Gemini統合スキル」設定済みなら、普段のGeminiで「御朱印マップ用に出して」と言うだけでOKです。
+              ※ 上にエリアや条件を入れておくと、Geminiに貼って送るだけで1発でリスト＋コードブロックが返ります。
             </p>
           </div>
 
