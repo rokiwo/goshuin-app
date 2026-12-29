@@ -948,29 +948,21 @@ function AppContent({ activeTab, setActiveTab }) {
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSettingsMenuOpen(false);
-                    setIsBackupModalOpen(true);
-                  }}
-                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-kin flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
-                >
+                <div className="w-full p-3 rounded-2xl bg-washi-dark/70 border border-kin/30 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                    <div className="w-9 h-9 rounded-xl bg-amber-100/80 text-amber-800 flex items-center justify-center shrink-0">
                       <HardDrive className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
                       <p className="font-serif font-bold text-xs text-sumi">
-                        データ移行・バックアップ
+                        バックアップ・復元は「あしあと」に統合
                       </p>
-                      <p className="text-[10px] text-sumi-muted truncate">
-                        機種変更用のファイル書き出し・復元
+                      <p className="text-[10px] text-sumi-muted">
+                        あしあと設定 → バックアップから一括管理できます
                       </p>
                     </div>
                   </div>
-                  <span className="text-[10px] text-sumi-muted shrink-0">開く →</span>
-                </button>
+                </div>
               </div>
             </div>
           </div>
