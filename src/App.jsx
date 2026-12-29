@@ -723,7 +723,7 @@ function AppContent({ activeTab, setActiveTab }) {
               visitMap={visitMap}
               onSelectSpotOnMap={handleSelectSpot}
               onShowPrefectureFavoritesOnMap={handleShowPrefectureFavoritesOnMap}
-              onOpenAiSettings={() => setIsAiModalOpen(true)}
+              onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
               isCoupleConnected={isCoupleConnected}
               onQuickSyncCouple={handleQuickSyncCouple}
             />
@@ -840,64 +840,6 @@ function AppContent({ activeTab, setActiveTab }) {
                   type="button"
                   onClick={() => {
                     setIsSettingsMenuOpen(false);
-                    setIsCoupleModalOpen(true);
-                  }}
-                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-pink-400 flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                        isCoupleConnected
-                          ? 'bg-[#b84a62] text-white'
-                          : 'bg-pink-100 text-pink-600'
-                      }`}
-                    >
-                      <Heart className={`w-4 h-4 ${isCoupleConnected ? 'fill-white' : ''}`} />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-serif font-bold text-xs text-sumi">
-                        夫婦クラウド共有・同期
-                      </p>
-                      <p className="text-[10px] text-sumi-muted truncate">
-                        {isCoupleConnected
-                          ? '合言葉で接続中（お気に入り・御朱印帳を自動同期）'
-                          : '合言葉を設定して2人のスマホで自動共有'}
-                      </p>
-                    </div>
-                  </div>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                      isCoupleConnected
-                        ? 'bg-pink-100 text-pink-700 border border-pink-300'
-                        : 'bg-sumi/10 text-sumi-muted'
-                    }`}
-                  >
-                    {isCoupleConnected ? '共有中' : '未設定'}
-                  </span>
-                </button>
-
-                {isCoupleConnected && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setIsSettingsMenuOpen(false);
-                      try {
-                        await handleQuickSyncCouple();
-                      } catch {
-                        emitToast('同期に失敗しました。通信状況をご確認ください', 'warn');
-                      }
-                    }}
-                    className="w-full py-2 px-3 rounded-xl bg-pink-50 border border-pink-300 text-pink-700 text-xs font-serif font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>今すぐ夫婦データを手動同期する</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSettingsMenuOpen(false);
                     runCoordinateRepair({ forceAll: true, notifyIfNone: true });
                   }}
                   className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-shuiro flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
@@ -918,36 +860,6 @@ function AppContent({ activeTab, setActiveTab }) {
                   <span className="text-[10px] text-shuiro font-bold shrink-0">実行 →</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSettingsMenuOpen(false);
-                    setIsAiModalOpen(true);
-                  }}
-                  className="w-full p-3 rounded-2xl bg-washi-dark border border-kin/50 hover:border-kin flex items-center justify-between gap-3 active:scale-[0.99] transition text-left"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-9 h-9 rounded-xl bg-sumi text-kin flex items-center justify-center shrink-0">
-                      <KeyRound className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-serif font-bold text-xs text-sumi">Gemini AI 設定</p>
-                      <p className="text-[10px] text-sumi-muted truncate">
-                        AIルート作成・御朱印鑑定のAPIキー設定
-                      </p>
-                    </div>
-                  </div>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                      hasApiKey
-                        ? 'bg-kin/20 text-kin-dark border border-kin'
-                        : 'bg-sumi/10 text-sumi-muted'
-                    }`}
-                  >
-                    {hasApiKey ? '設定済' : '未設定'}
-                  </span>
-                </button>
-
                 <div className="w-full p-3 rounded-2xl bg-washi-dark/70 border border-kin/30 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-9 h-9 rounded-xl bg-amber-100/80 text-amber-800 flex items-center justify-center shrink-0">
@@ -955,10 +867,10 @@ function AppContent({ activeTab, setActiveTab }) {
                     </div>
                     <div className="min-w-0">
                       <p className="font-serif font-bold text-xs text-sumi">
-                        バックアップ・復元は「あしあと」に統合
+                        合言葉・同期・バックアップは「あしあと」に統合
                       </p>
                       <p className="text-[10px] text-sumi-muted">
-                        あしあと設定 → バックアップから一括管理できます
+                        あしあと設定から一括管理できます（御朱印側の個別API設定は廃止しました）
                       </p>
                     </div>
                   </div>
@@ -1001,7 +913,7 @@ function AppContent({ activeTab, setActiveTab }) {
                 );
               }
             }}
-            onOpenAiSettings={() => setIsAiModalOpen(true)}
+            onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
           />
         )}
 
@@ -1018,7 +930,7 @@ function AppContent({ activeTab, setActiveTab }) {
           books={goshuinBooks || []}
           userLocation={userLocation}
           onRegistered={() => setActiveTab('album')}
-          onOpenAiSettings={() => setIsAiModalOpen(true)}
+          onOpenAiSettings={() => emitToast('御朱印側の個別API設定は廃止しました', 'warn')}
         />
 
         <CoupleSyncModal

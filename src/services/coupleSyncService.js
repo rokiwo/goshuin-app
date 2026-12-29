@@ -251,7 +251,20 @@ export function isValidCouplePasscodeClient(rawCode) {
  * 保存されている夫婦の合言葉を取得
  */
 export function getSavedCouplePasscode() {
-  return localStorage.getItem(STORAGE_KEY_PASSCODE) || '';
+  const direct = localStorage.getItem(STORAGE_KEY_PASSCODE) || '';
+  if (direct.trim()) return direct.trim();
+  try {
+    const rawHub = localStorage.getItem('ashiato_hub_config_v1');
+    if (rawHub) {
+      const parsed = JSON.parse(rawHub);
+      if (parsed && typeof parsed.passcode === 'string' && parsed.passcode.trim()) {
+        return parsed.passcode.trim();
+      }
+    }
+  } catch {
+    // JSON解析失敗時は空文字でフォールバック
+  }
+  return '';
 }
 
 /**
