@@ -9,26 +9,23 @@ import {
   CheckCircle2,
   Compass,
   Loader2,
-  KeyRound,
   Star,
   Trash2,
   Search,
   Plus,
   ExternalLink,
   Navigation,
-  Cpu,
   CheckSquare,
   Square,
   RefreshCw,
   NotebookPen,
-  Check
+  Check,
+  Copy,
+  ChevronDown,
+  ChevronUp,
+  Award
 } from 'lucide-react';
 import { emitToast } from '../utils/toast.js';
-import {
-  generateFavoritePrefectureRoute,
-  getGeminiApiKey,
-  getGeminiModel
-} from '../services/geminiService.js';
 import {
   db,
   ALL_PREFECTURES,
@@ -48,10 +45,9 @@ import { geocodeJapaneseAddress } from '../services/accurateGeocoder.js';
 import { useLiveQuery } from 'dexie-react-hooks';
 
 /**
- * 【Gemini 4 Hydrogen 搭載】
- * 1. 都道府県別に整理された「お気に入り神社・お寺」の表示・検索追加・管理
- * 2. 選択した県のお気に入り神社を最適な順序で回る「Gemini 4 Hydrogen 最適巡拝ルート作成」
- * 3. 現在地周辺のおすすめ御朱印めぐりコース作成
+ * 1. 都道府県別の参拝済みカウント＆「★行きたい」お気に入り神社・お寺の検索追加・管理
+ * 2. API不要でチェックした「★行きたい」社寺をそのまま Gemini へ渡せる「最適巡拝ルート提案」
+ * 3. ワンタップで選んだ社寺を複数経由地 Google マップで開くナビ導線
  */
 export default function AiConciergeView({
   userLocation,
@@ -61,13 +57,13 @@ export default function AiConciergeView({
   visitMap = {},
   onSelectSpotOnMap,
   onShowPrefectureFavoritesOnMap,
-  onOpenAiSettings,
   onOpenGeminiImport,
   isCoupleConnected = false,
   onQuickSyncCouple
 }) {
   const [isQuickSyncing, setIsQuickSyncing] = useState(false);
   const [quickSyncLabel, setQuickSyncLabel] = useState('');
+  const [showPrefStatsDrawer, setShowPrefStatsDrawer] = useState(false);
 
   const handleManualFavSync = async () => {
     if (!onQuickSyncCouple || isQuickSyncing) return;
@@ -92,6 +88,70 @@ export default function AiConciergeView({
     () => groupFavoritesByPrefecture(favorites),
     [favorites]
   );
+
+  // 都道府県ごとの「参拝済み社寺数・御朱印体数・★行きたい件数」を集計
+  const prefStatsSummary = useMemo(() => {
+    const visitByPref = {};
+    const spotIdSets = {};
+    let totalStamps = 0;
+    let totalVisitedSpots = 0;
+
+    for (const v of allVisits) {
+      if (!v || !v.visited) continue;
+      const rawPref = v.prefecture && ALL_PREFECTURES.includes(v.prefecture) ? v.prefecture : '';
+      const pref = rawPref || extractPrefectureFromSpot(v) || '未分類';
+      if (!visitByPref[pref]) {
+        visitByPref[pref] = { visitedSpots: 0, stamps: 0 };
+        spotIdSets[pref] = new Set();
+      }
+      const spotKey = v.spotId || v.id || `${v.name || ''}_${v.address || ''}`;
+      if (!spotIdSets[pref].has(spotKey)) {
+        spotIdSets[pref].add(spotKey);
+        visitByPref[pref].visitedSpots += 1;
+        totalVisitedSpots += 1;
+      }
+      const stampCount =
+        Array.isArray(v.photos) && v.photos.length > 0
+          ? v.photos.length
+          : Math.max(1, Number(v.visitCount) || 1);
+      visitByPref[pref].stamps += stampCount;
+      totalStamps += stampCount;
+    }
+
+    const favCountByPref = {};
+    for (const grp of prefectureGroups) {
+      favCountByPref[grp.prefecture] = grp.count;
+    }
+
+    const conqueredPrefCount = ALL_PREFECTURES.filter(
+      (p) => (visitByPref[p]?.visitedSpots || 0) > 0
+    ).length;
+
+    const allPrefRows = [...new Set([...Object.keys(visitByPref), ...Object.keys(favCountByPref)])]
+      .filter((p) => (visitByPref[p]?.visitedSpots || 0) > 0 || (favCountByPref[p] || 0) > 0)
+      .map((pref) => ({
+        prefecture: pref,
+        visitedSpots: visitByPref[pref]?.visitedSpots || 0,
+        stamps: visitByPref[pref]?.stamps || 0,
+        favCount: favCountByPref[pref] || 0
+      }))
+      .sort((a, b) => {
+        if (b.visitedSpots !== a.visitedSpots) return b.visitedSpots - a.visitedSpots;
+        if (b.favCount !== a.favCount) return b.favCount - a.favCount;
+        return ALL_PREFECTURES.indexOf(a.prefecture) - ALL_PREFECTURES.indexOf(b.prefecture);
+      });
+
+    return {
+      visitByPref,
+      favCountByPref,
+      conqueredPrefCount,
+      totalVisitedSpots,
+      totalStamps,
+      totalFavCount: favorites.length,
+      favPrefCount: prefectureGroups.length,
+      allPrefRows
+    };
+  }, [allVisits, prefectureGroups, favorites.length]);
 
   // 現在選択されている都道府県
   const [selectedPrefecture, setSelectedPrefecture] = useState('');
@@ -319,66 +379,169 @@ export default function AiConciergeView({
     emitToast(`「${cand.name}」を${pref}のお気に入りに追加しました`);
   };
 
-  // ルート作成オプション
+  // ルート作成オプション（API不要・Geminiプロンプト連携）
   const [transportMode, setTransportMode] = useState('car');
   const [startTime, setStartTime] = useState('09:00');
   const [startPointNote, setStartPointNote] = useState('');
+  const [routeWishNote, setRouteWishNote] = useState('');
+  const [showRoutePromptPreview, setShowRoutePromptPreview] = useState(false);
 
-  const [isGenerating, setIsGenerating] = useState(false);
   const [favErrorMsg, setFavErrorMsg] = useState('');
-  const [currentRoute, setCurrentRoute] = useState(null);
-  const configuredModelId = getGeminiModel();
+  const [currentRoute] = useState(null);
 
-  // 過去に生成したAIルート履歴をIndexedDBから取得
+  // 過去に保存されたルート履歴をIndexedDBから取得（既存データ閲覧用）
   const savedRoutes = useLiveQuery(
     () => db.aiRoutes.orderBy('createdAt').reverse().limit(8).toArray(),
     [],
     []
   );
 
-  // ★選択した都道府県のお気に入り神社を最適な順番で回るルートを生成
-  const handleGenerateFavoriteRoute = async () => {
-    setFavErrorMsg('');
-    if (!getGeminiApiKey()) {
-      onOpenAiSettings();
-      return;
-    }
-
-    const targetList = effectiveCheckedFavorites;
-    if (targetList.length === 0) {
-      setFavErrorMsg('ルートに含めるお気に入り神社にチェックを入れてください。');
-      return;
-    }
-
+  const copyTextSafely = async (text) => {
     try {
-      setIsGenerating(true);
-      const routePlan = await generateFavoritePrefectureRoute({
-        prefecture: selectedPrefecture,
-        favoriteSpots: targetList,
-        userLocation,
-        visitMap,
-        transportMode,
-        startTime,
-        startPointNote
-      });
-
-      setCurrentRoute(routePlan);
-
-      await db.aiRoutes.add({
-        createdAt: new Date().toISOString(),
-        areaName: `${selectedPrefecture}のお気に入り巡拝`,
-        plan: routePlan
-      });
-    } catch (err) {
-      if (err.message === 'API_KEY_MISSING') {
-        onOpenAiSettings();
-      } else {
-        setFavErrorMsg(err.message || 'AIルート生成中にエラーが発生しました。');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
       }
-    } finally {
-      setIsGenerating(false);
+    } catch {
+      // fallback below
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
     }
   };
+
+  // チェックした「★行きたい」社寺をそのまま Gemini へ渡すルート提案プロンプトを生成
+  const buildFavoriteRouteGeminiPrompt = () => {
+    const targetList = effectiveCheckedFavorites;
+    const modeLabel =
+      transportMode === 'car'
+        ? '車・ドライブ（駐車場情報も優先）'
+        : transportMode === 'walk'
+        ? '徒歩メイン'
+        : '電車・バス併用（最寄り駅・バス案内付き）';
+
+    const startLine = startPointNote.trim()
+      ? startPointNote.trim()
+      : userLocation && toFiniteCoord(userLocation.lat) !== undefined && toFiniteCoord(userLocation.lng) !== undefined
+      ? `現在地付近（${Number(userLocation.lat).toFixed(4)}, ${Number(userLocation.lng).toFixed(4)}）`
+      : `${selectedPrefecture}内の回りやすい起点から`;
+
+    const spotLines = targetList.map((f, idx) => {
+      const typeLabel = f.type === 'temple' ? '寺院' : '神社';
+      const visitedTag = visitMap[f.spotId]?.visited ? '【再訪（参拝済）】' : '【未参拝】';
+      const addr = f.address ? ` / 住所: ${f.address}` : '';
+      const memo = f.memo ? ` / メモ: ${f.memo}` : '';
+      return `${idx + 1}. ${f.name}（${typeLabel}）${visitedTag}${addr}${memo}`;
+    });
+
+    const wishBlock = routeWishNote.trim() ? `\n・希望・こだわり：${routeWishNote.trim()}` : '';
+
+    return `以下の「★行きたい」神社・お寺リスト（${selectedPrefecture}・全${targetList.length}社寺）を、最も効率よく気持ちよく回れる御朱印巡りルートに組み替えて提案してください。
+
+【巡拝条件】
+・エリア：${selectedPrefecture}
+・移動手段：${modeLabel}
+・出発時刻：${startTime || '09:00'}頃
+・出発地点：${startLine}${wishBlock}
+
+【行きたい社寺リスト】
+${spotLines.join('\n')}
+
+【出力ルール】
+・ゴール・成功の判定方法・理由・代替案・失敗しやすい点などの形式的なテンプレ見出しや長い前置きは書かず、すぐ見返せる実用的なプランにしてください。
+・次の構成でスマホで見やすくまとめてください：
+  1. おすすめの巡拝順と並べ替えの理由（一筆書きで無駄がない順）
+  2. 時間割タイムライン（到着〜出発時刻、移動時間・手段、滞在目安、御朱印受付時間への注意点）
+  3. 途中のランチ・休憩カフェのおすすめ（ルート上または近隣で1〜2候補）
+  4. 駐車場・アクセス・御朱印のワンポイント注意
+  5. この順番でそのまま開ける Googleマップの経路リンク（URL）`;
+  };
+
+  // ★API不要：プロンプトをコピーして Gemini を開く
+  const handleCopyRoutePromptAndOpenGemini = async () => {
+    setFavErrorMsg('');
+    if (effectiveCheckedFavorites.length === 0) {
+      setFavErrorMsg('ルートに含めるお気に入り社寺にチェックを入れてください。');
+      return;
+    }
+    const promptText = buildFavoriteRouteGeminiPrompt();
+    const copied = await copyTextSafely(promptText);
+    if (copied) {
+      emitToast(
+        `✨ ${selectedPrefecture}（${effectiveCheckedFavorites.length}社寺）のルート作成プロンプトをコピーしました！Geminiに貼り付けて送信してください`
+      );
+    } else {
+      setShowRoutePromptPreview(true);
+      emitToast('Geminiを開きます（下のプレビューからコピーしてください）', 'warn');
+    }
+    try {
+      window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
+    } catch {
+      // ignore
+    }
+  };
+
+  // プロンプトだけコピー
+  const handleCopyRoutePromptOnly = async () => {
+    setFavErrorMsg('');
+    if (effectiveCheckedFavorites.length === 0) {
+      setFavErrorMsg('ルートに含めるお気に入り社寺にチェックを入れてください。');
+      return;
+    }
+    const promptText = buildFavoriteRouteGeminiPrompt();
+    const copied = await copyTextSafely(promptText);
+    if (copied) {
+      emitToast('📋 Geminiルート提案プロンプトをコピーしました');
+    } else {
+      setShowRoutePromptPreview(true);
+      setFavErrorMsg('クリップボードへの自動コピーに失敗しました。下のプレビュー欄からコピーしてください。');
+    }
+  };
+
+  // 選んだ「★行きたい」社寺をそのまま複数経由地 Google マップで開くURL
+  const selectedFavoritesGoogleMapsUrl = useMemo(() => {
+    const list = effectiveCheckedFavorites;
+    if (!list || list.length === 0) return '';
+    const pts = list.map((f) => {
+      const lat = toFiniteCoord(f.lat);
+      const lng = toFiniteCoord(f.lng);
+      if (lat !== undefined && lng !== undefined) return `${lat},${lng}`;
+      return `${f.name} ${f.prefecture || selectedPrefecture || ''}`.trim();
+    });
+    if (pts.length === 1) {
+      return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(pts[0])}`;
+    }
+    const travelmode =
+      transportMode === 'walk'
+        ? 'walking'
+        : transportMode === 'car'
+        ? 'driving'
+        : 'transit';
+    const origin = encodeURIComponent(pts[0]);
+    const destination = encodeURIComponent(pts[pts.length - 1]);
+    const waypoints =
+      travelmode === 'transit'
+        ? ''
+        : pts
+            .slice(1, -1)
+            .slice(0, 9)
+            .map((w) => encodeURIComponent(w))
+            .join('%7C');
+    return `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}${
+      waypoints ? `&waypoints=${waypoints}` : ''
+    }&travelmode=${travelmode}`;
+  }, [effectiveCheckedFavorites, transportMode, selectedPrefecture]);
 
   // ステップに対応するスポットを「ID完全一致優先 → 名称一致」の2段階で特定（同名別県誤爆を防止）
   const findSpotForStep = (step) => {
@@ -477,6 +640,83 @@ export default function AiConciergeView({
                   <RefreshCw className={`w-3 h-3 ${isQuickSyncing ? 'animate-spin' : ''}`} />
                   <span>{isQuickSyncing ? '同期中' : quickSyncLabel || '共有更新'}</span>
                 </button>
+              )}
+            </div>
+
+            {/* ⛩️ 都道府県別カウントサマリー（参拝済み＆★行きたい） */}
+            <div className="rounded-xl bg-gradient-to-r from-washi-dark/90 to-amber-50/70 border border-kin/50 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap text-[11px] font-serif font-bold text-sumi">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-shuiro text-washi">
+                    <Award className="w-3 h-3 text-kin" />
+                    <span>制覇 {prefStatsSummary.conqueredPrefCount}/47県</span>
+                  </span>
+                  <span className="text-sumi">
+                    ⛩️ 参拝済 <strong>{prefStatsSummary.totalVisitedSpots}</strong>社寺
+                    <span className="text-[10px] text-sumi-muted font-normal ml-0.5">
+                      ({prefStatsSummary.totalStamps}体)
+                    </span>
+                  </span>
+                  <span className="text-amber-800">
+                    ★ 行きたい <strong>{prefStatsSummary.totalFavCount}</strong>件
+                  </span>
+                </div>
+                {prefStatsSummary.allPrefRows.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPrefStatsDrawer((v) => !v)}
+                    className="shrink-0 px-2 py-1 rounded-lg bg-washi border border-kin/50 text-[10px] font-serif font-bold text-sumi flex items-center gap-0.5 active:scale-95 transition"
+                  >
+                    <span>県別内訳</span>
+                    {showPrefStatsDrawer ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {showPrefStatsDrawer && prefStatsSummary.allPrefRows.length > 0 && (
+                <div className="pt-1.5 border-t border-kin/30 grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                  {prefStatsSummary.allPrefRows.map((row) => {
+                    const hasFav = row.favCount > 0;
+                    const isSelected = hasFav && row.prefecture === selectedPrefecture;
+                    return (
+                      <button
+                        key={row.prefecture}
+                        type="button"
+                        onClick={() => {
+                          if (hasFav) {
+                            setSelectedPrefecture(row.prefecture);
+                            setShowPrefStatsDrawer(false);
+                          }
+                        }}
+                        className={`text-left px-2 py-1.5 rounded-lg border text-[10px] transition ${
+                          isSelected
+                            ? 'bg-shuiro text-washi border-kin shadow-sm'
+                            : hasFav
+                            ? 'bg-washi border-kin/40 text-sumi hover:border-shuiro cursor-pointer'
+                            : 'bg-washi/60 border-washi-border text-sumi-muted cursor-default'
+                        }`}
+                      >
+                        <div className="font-serif font-bold truncate">{row.prefecture}</div>
+                        <div
+                          className={`flex items-center gap-1.5 mt-0.5 font-sans font-bold ${
+                            isSelected ? 'text-kin-light' : 'text-sumi-muted'
+                          }`}
+                        >
+                          <span className={isSelected ? 'text-washi' : 'text-shuiro'}>
+                            ⛩️{row.visitedSpots}
+                          </span>
+                          <span className={isSelected ? 'text-kin' : 'text-amber-700'}>
+                            ★{row.favCount}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
 
@@ -705,6 +945,7 @@ export default function AiConciergeView({
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                   {prefectureGroups.map((grp) => {
                     const active = grp.prefecture === selectedPrefecture;
+                    const visitedCnt = prefStatsSummary.visitByPref[grp.prefecture]?.visitedSpots || 0;
                     return (
                       <button
                         key={grp.prefecture}
@@ -719,11 +960,20 @@ export default function AiConciergeView({
                         <span>{grp.prefecture}</span>
                         <span
                           className={`px-1.5 py-0.2 rounded-full text-[10px] font-sans font-black ${
-                            active ? 'bg-kin text-sumi' : 'bg-sumi/15 text-sumi'
+                            active ? 'bg-kin text-sumi' : 'bg-amber-100 text-amber-900'
                           }`}
                         >
-                          {grp.count}
+                          ★{grp.count}
                         </span>
+                        {visitedCnt > 0 && (
+                          <span
+                            className={`px-1.5 py-0.2 rounded-full text-[10px] font-sans font-black ${
+                              active ? 'bg-washi/20 text-washi' : 'bg-shuiro/10 text-shuiro'
+                            }`}
+                          >
+                            ⛩️{visitedCnt}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -735,7 +985,8 @@ export default function AiConciergeView({
                     <span className="font-serif font-bold text-sumi flex items-center gap-1 min-w-0 truncate">
                       <MapPin className="w-3.5 h-3.5 text-shuiro shrink-0" />
                       <span className="truncate">
-                        {selectedPrefecture}のお気に入り（{visiblePrefFavorites.length}社寺）
+                        {selectedPrefecture}（★{visiblePrefFavorites.length}件・⛩️参拝済
+                        {prefStatsSummary.visitByPref[selectedPrefecture]?.visitedSpots || 0}社寺）
                       </span>
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -978,24 +1229,24 @@ export default function AiConciergeView({
             )}
           </div>
 
-          {/* ★2. Gemini 4 Hydrogen API による「選択した県のお気に入り神社 最適巡拝ルート作成」パネル */}
+          {/* ★2. API不要：Geminiへプロンプト送信で「選択した県の★行きたい社寺 最適巡拝ルート提案」パネル */}
           <div className="rounded-2xl bg-sumi text-washi p-4 border-2 border-kin shadow-xl space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-kin/20 border border-kin flex items-center justify-center text-kin shrink-0">
-                  <Cpu className="w-5 h-5" />
+                  <Sparkles className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <span className="px-2 py-0.2 rounded-full bg-kin text-sumi font-mono font-black text-[9px]">
-                      {configuredModelId}
+                    <span className="px-2 py-0.2 rounded-full bg-kin text-sumi font-serif font-black text-[9px]">
+                      API不要・無料
                     </span>
                     <span className="text-[10px] text-kin font-serif font-bold">
-                      最新AIルート最適化
+                      Geminiプロンプト連携
                     </span>
                   </div>
                   <h3 className="font-serif font-bold text-sm text-washi mt-0.5">
-                    {selectedPrefecture}のお気に入り神社 最適巡拝プランナー
+                    {selectedPrefecture}の★行きたい社寺 巡拝ルート提案
                   </h3>
                 </div>
               </div>
@@ -1056,27 +1307,96 @@ export default function AiConciergeView({
               </div>
             </div>
 
-            {/* AI ルート生成ボタン */}
+            {/* 希望・こだわり（任意） */}
+            <div className="space-y-1">
+              <label className="text-[10px] text-washi/80 block">
+                4. 希望・こだわり（任意）
+              </label>
+              <input
+                type="text"
+                value={routeWishNote}
+                onChange={(e) => setRouteWishNote(e.target.value)}
+                placeholder="例: ご当地ランチも寄りたい、16時までに帰りたい、階段少なめ"
+                className="w-full rounded-xl bg-sumi-light border border-kin/40 px-2.5 py-1.5 text-xs text-washi placeholder:text-washi/40 focus:outline-none"
+              />
+            </div>
+
+            {/* メインアクション：プロンプトをコピーして Gemini を開く */}
             <button
               type="button"
-              disabled={isGenerating || effectiveCheckedFavorites.length === 0}
-              onClick={handleGenerateFavoriteRoute}
-              className="w-full py-3 rounded-xl bg-gradient-to-r from-shuiro to-shuiro-dark text-washi font-serif font-bold text-xs sm:text-sm border border-kin shadow-lg flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-50"
+              disabled={effectiveCheckedFavorites.length === 0}
+              onClick={handleCopyRoutePromptAndOpenGemini}
+              className="w-full py-3 px-3 rounded-xl bg-gradient-to-r from-shuiro to-shuiro-dark text-washi font-serif font-bold text-xs sm:text-sm border border-kin shadow-lg flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-50"
             >
-              {isGenerating ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-kin" />
-                  <span>Gemini AIが最適な参拝順序を計算中...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4 text-kin" />
-                  <span>
-                    {selectedPrefecture}のお気に入り({effectiveCheckedFavorites.length}件)の最適順序を算出
-                  </span>
-                </>
-              )}
+              <Sparkles className="w-4 h-4 text-kin shrink-0" />
+              <span>
+                プロンプトをコピーして Gemini でルート作成（{effectiveCheckedFavorites.length}件）
+              </span>
+              <ExternalLink className="w-3.5 h-3.5 text-kin shrink-0" />
             </button>
+
+            {/* サブアクション：プロンプトだけコピー / Googleマップで直接開く */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={effectiveCheckedFavorites.length === 0}
+                onClick={handleCopyRoutePromptOnly}
+                className="py-2 px-2.5 rounded-xl bg-sumi-light border border-kin/50 text-washi font-serif font-bold text-[11px] flex items-center justify-center gap-1.5 active:scale-95 transition disabled:opacity-45"
+              >
+                <Copy className="w-3.5 h-3.5 text-kin shrink-0" />
+                <span>プロンプトのみコピー</span>
+              </button>
+
+              {selectedFavoritesGoogleMapsUrl ? (
+                <a
+                  href={selectedFavoritesGoogleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="py-2 px-2.5 rounded-xl bg-kin/15 border border-kin text-kin font-serif font-bold text-[11px] flex items-center justify-center gap-1.5 active:scale-95 transition"
+                >
+                  <Navigation className="w-3.5 h-3.5 text-shuiro shrink-0" />
+                  <span>Googleマップで開く</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="py-2 px-2.5 rounded-xl bg-sumi-light border border-washi/15 text-washi/40 font-serif font-bold text-[11px] flex items-center justify-center gap-1.5"
+                >
+                  <Navigation className="w-3.5 h-3.5 shrink-0" />
+                  <span>Googleマップで開く</span>
+                </button>
+              )}
+            </div>
+
+            {/* 送信するプロンプトのプレビュー開閉 */}
+            {effectiveCheckedFavorites.length > 0 && (
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowRoutePromptPreview((v) => !v)}
+                  className="text-[10px] text-kin/90 font-serif font-bold flex items-center gap-1 hover:underline"
+                >
+                  {showRoutePromptPreview ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
+                  )}
+                  <span>
+                    {showRoutePromptPreview ? 'プロンプト内容を閉じる' : 'Geminiに送るプロンプト内容を確認'}
+                  </span>
+                </button>
+                {showRoutePromptPreview && (
+                  <textarea
+                    readOnly
+                    value={buildFavoriteRouteGeminiPrompt()}
+                    rows={8}
+                    onFocus={(e) => e.target.select()}
+                    className="mt-1.5 w-full rounded-xl bg-black/40 border border-kin/30 p-2.5 text-[10px] leading-relaxed text-washi/90 font-mono focus:outline-none"
+                  />
+                )}
+              </div>
+            )}
 
             {favErrorMsg && (
               <div className="p-2.5 rounded-xl bg-shuiro/20 border border-shuiro text-washi text-xs">
@@ -1223,12 +1543,12 @@ export default function AiConciergeView({
           )}
         </div>
       ) : (
-        <div className="jabara-card rounded-2xl p-5 text-center space-y-2">
-          <p className="font-serif font-bold text-sm text-sumi">
-            都道府県を選んでボタンを押すと、Gemini AI がお気に入り神社を最も効率よく回れる順番を計算します
+        <div className="jabara-card rounded-2xl p-4 text-center space-y-1.5">
+          <p className="font-serif font-bold text-xs sm:text-sm text-sumi">
+            行きたい社寺にチェックを入れて「Gemini でルート作成」を押すだけ！
           </p>
-          <p className="text-xs text-sumi-muted">
-            作成したルートはスマホ内に自動保存され、ワンタップでGoogleマップの経路ナビとしても開けます。
+          <p className="text-[11px] text-sumi-muted leading-relaxed">
+            API設定・課金は不要です。コピーされたプロンプトをそのまま Gemini に貼るだけで、一筆書きの巡拝順・時間割・ランチ候補・Googleマップ経路リンクまで作れます。
           </p>
         </div>
       )}
